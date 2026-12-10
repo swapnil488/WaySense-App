@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">WaySense</string>
+    <string name="camera_view">Camera view</string>
+    <string name="starting">Starting…</string>
+    <string name="paused">Guiding paused</string>
+
+    <string name="start_guiding">Start guiding</string>
+    <string name="pause_guiding">Pause guiding</string>
+    <string name="voice_on">Voice: on</string>
+    <string name="voice_off">Voice: off</string>
+    <string name="test_motors">Test motors</string>
+    <string name="calibrate_floor">Calibrate floor</string>
+
+    <string name="belt_connected">Belt connected</string>
+    <string name="belt_connected_fw">Belt connected (firmware %1$s)</string>
+    <string name="belt_searching">Searching for belt…</string>
+    <string name="belt_connecting">Connecting to belt…</string>
+    <string name="belt_disconnected">Belt not connected</string>
+    <string name="bluetooth_off">Bluetooth is off</string>
+    <string name="need_bluetooth">Bluetooth permission needed to reach the belt</string>
+    <string name="need_camera">Camera permission is needed for guidance</string>
+
+    <string name="distances">Forward: %1$s   Floor: %2$s   (normal floor %3$s)</string>
+    <string name="no_data">Forward: –   Floor: –</string>
+    <string name="not_set">not set</string>
+    <string name="clear_range">clear</string>
+    <string name="fault">fault</string>
+    <string name="obstacle">obstacle</string>
+
+    <string name="clear_text">Path clear</string>
+    <string name="go_left_text">← Go left (%1$s ahead)</string>
+    <string name="go_right_text">Go right → (%1$s ahead)</string>
+    <string name="stop_text">■ Stop: %1$s ahead</string>
+    <string name="drop_text">⚠ Drop-off ahead: stop</string>
+
+    <string name="model_failed">Could not load the detector: %1$s</string>
+    <string name="camera_failed">Could not start the camera: %1$s</string>
+
+    <!-- Spoken -->
+    <string name="guiding_on_spoken">Guiding on</string>
+    <string name="guiding_off_spoken">Guiding paused</string>
+    <string name="voice_on_spoken">Voice on</string>
+    <string name="voice_off_spoken">Voice off</string>
+    <string name="testing_spoken">Testing motors: left, centre, right</string>
+    <string name="calibrate_spoken">Calibrating the floor. Stand still and look ahead.</string>
+    <string name="belt_not_connected">The belt is not connected</string>
+    <string name="belt_connected_spoken">Belt connected</string>
+    <string name="belt_lost_spoken">Belt disconnected. Searching.</string>
+    <string name="belt_silent_spoken">The belt is not responding</string>
+    <string name="bluetooth_off_spoken">Bluetooth is off</string>
+    <string name="go_left_spoken">%1$s ahead. Go left.</string>
+    <string name="go_right_spoken">%1$s ahead. Go right.</string>
+    <string name="stop_spoken">Stop. %1$s ahead %2$s</string>
+    <string name="clear_spoken">Path clear</string>
+    <string name="drop_spoken">Drop-off ahead. Stop.</string>
+    <string name="step_spoken">Step or low obstacle ahead</string>
+    <string name="sensor_fault_spoken">Belt sensor problem</string>
+    <string name="motor_fault_spoken">Vibration motor problem</string>
+    <string name="battery_low_spoken">Phone battery low, %1$d percent</string>
+    <string name="under_a_metre">, under one metre</string>
+    <string name="about_metres">, about %1$.1f metres</string>
+</resources>
