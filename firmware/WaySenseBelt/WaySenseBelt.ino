@@ -12,7 +12,8 @@
 //  warning whenever the phone is not guiding.
 //
 //  Serial Monitor (115200) prints one short line a second:
-//    "55/181 f0 P1"  = forward cm / floor cm, flags, phone connected (1/0)
+//    "55/181 f0 P1 c1" = forward cm / floor cm, flags, phones connected,
+//                        commands received from the phone in the last second
 // =====================================================================
 #include <Wire.h>
 #include <Preferences.h>
@@ -44,6 +45,7 @@ bool phoneConnected = false;
 unsigned long connectedAt = 0;
 bool helloSent = false;
 String rxLine;
+int cmdCount = 0;
 
 int fwdCm = NO_ECHO, floorCm = NO_ECHO;
 int flags = 0;
@@ -196,6 +198,7 @@ void readPhone() {
 
 void handleCommand(const char *t) {
   unsigned long now = millis();
+  cmdCount++;
   switch (t[0]) {
     case 'A':
       lastHeartbeat = now;
@@ -292,6 +295,12 @@ void setup() {
   nearCm = prefs.getInt("near", nearCm);
   dropCm = prefs.getInt("drop", dropCm);
 
+  ble.onConnect([](const BLEConnInfo &c) {
+    Serial.printf("+ %s\n", c.getAddress().toString().c_str());
+  });
+  ble.onDisconnect([](const BLEConnInfo &c, uint8_t reason) {
+    Serial.printf("- %s\n", c.getAddress().toString().c_str());
+  });
   BTStatus st = ble.begin("WaySense");   // advertises the UART service as "WaySense"
   if (!st) Serial.printf("BLE start failed: %s\n", st.toString());
 
@@ -337,7 +346,8 @@ void loop() {
   }
   if (now - lastPrint >= 1000) {
     lastPrint = now;
-    Serial.printf("%d/%d f%d P%d\n", fwdCm, floorCm, flags, phoneConnected ? 1 : 0);
+    Serial.printf("%d/%d f%d P%d c%d\n", fwdCm, floorCm, flags, (int)ble.peerCount(), cmdCount);
+    cmdCount = 0;
   }
   delay(5);
 }
