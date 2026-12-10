@@ -27,3 +27,10 @@ AGP 9.5.2, Gradle 9.9.1, compileSdk 36, minSdk 26 (Android 8+), Java 11.
 | `Protocol.java` / `PROTOCOL.md` | Messages shared with the ESP32 firmware |
 | `Speaker.java` | Text-to-speech with anti-spam rules |
 | `OverlayView.java` | Boxes and blockage bars on the preview |
+
+## ESP32 firmware
+`firmware/WaySenseBelt/WaySenseBelt.ino` — open in Arduino IDE, board **ESP32 Dev Module**, Upload Speed **115200**.
+Needs the **esp32 by Espressif 4.x** board package (uses the new `BLE.h` / `BLEStream` API; no extra libraries).
+It advertises as `WaySense`, reads both ultrasonic sensors, drives the three DRV2605L motors and handles drop-off
+and forward-obstacle warnings on its own. The first time it starts it learns the normal floor distance from
+10 readings (stand still, looking ahead); **Calibrate floor** in the app redoes this.
