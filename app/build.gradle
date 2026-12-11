@@ -10,8 +10,8 @@ android {
         applicationId "com.waysense.app"
         minSdk 26
         targetSdk 35
-        versionCode 2
-        versionName "1.1"
+        versionCode 3
+        versionName "2.0"
         ndk {
             // Real phones only (keeps the APK small; ONNX Runtime ships big native libraries)
             abiFilters 'arm64-v8a', 'armeabi-v7a'
@@ -33,10 +33,14 @@ android {
     }
 }
 
+// ARCore pulls in kotlin-stdlib-jdk7/jdk8 1.6.21, whose classes are already part of kotlin-stdlib 1.8+.
+configurations.configureEach {
+    exclude group: 'org.jetbrains.kotlin', module: 'kotlin-stdlib-jdk7'
+    exclude group: 'org.jetbrains.kotlin', module: 'kotlin-stdlib-jdk8'
+}
+
 dependencies {
     implementation libs.appcompat
-    implementation libs.camera.camera2
-    implementation libs.camera.lifecycle
-    implementation libs.camera.view
+    implementation libs.arcore
     implementation libs.onnxruntime.android
 }

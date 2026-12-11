@@ -59,6 +59,11 @@ final class Speaker implements TextToSpeech.OnInitListener {
         speak(text, TextToSpeech.QUEUE_FLUSH, now);
     }
 
+    /** Guidance already rate-limited by NavigationAdvisor: urgent ones interrupt. */
+    void announce(String text, boolean urgent) {
+        speak(text, urgent ? TextToSpeech.QUEUE_FLUSH : TextToSpeech.QUEUE_ADD, System.currentTimeMillis());
+    }
+
     /** Always spoken (button feedback, status changes), queued after the current message. */
     void inform(String text) {
         speak(text, TextToSpeech.QUEUE_ADD, System.currentTimeMillis());

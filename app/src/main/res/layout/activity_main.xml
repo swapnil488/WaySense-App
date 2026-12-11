@@ -10,8 +10,8 @@
         android:layout_height="0dp"
         android:layout_weight="1">
 
-        <androidx.camera.view.PreviewView
-            android:id="@+id/preview"
+        <android.opengl.GLSurfaceView
+            android:id="@+id/surface"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:contentDescription="@string/camera_view" />
@@ -21,6 +21,16 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:importantForAccessibility="no" />
+
+        <TextView
+            android:id="@+id/depth_status"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_margin="8dp"
+            android:background="#99000000"
+            android:padding="6dp"
+            android:textColor="#FFFFFF"
+            android:textSize="13sp" />
     </FrameLayout>
 
     <LinearLayout
@@ -45,7 +55,7 @@
             android:layout_marginTop="4dp"
             android:text="@string/no_data"
             android:textColor="#EBEBF5"
-            android:textSize="18sp" />
+            android:textSize="16sp" />
 
         <TextView
             android:id="@+id/decision"

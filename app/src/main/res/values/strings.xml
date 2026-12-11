@@ -35,6 +35,15 @@
     <string name="stop_text">■ Stop: %1$s ahead</string>
     <string name="drop_text">⚠ Drop-off ahead: stop</string>
 
+    <string name="arcore_missing">ARCore is not available on this phone (%1$s). Guidance needs Google Play Services for AR.</string>
+    <string name="camera_busy">Camera not available. Close other camera apps and reopen WaySense.</string>
+    <string name="depth_line">%1$s · %2$s · lane 1.5 m</string>
+    <string name="depth_ok">Depth ✓</string>
+    <string name="depth_unsupported">No depth on this phone (weaker fallback)</string>
+    <string name="depth_warming">Depth warming up</string>
+    <string name="depth_move">Move the phone a little to start</string>
+    <string name="floor_found">floor found</string>
+    <string name="floor_assumed">floor assumed 1.3 m below</string>
     <string name="model_failed">Could not load the detector: %1$s</string>
     <string name="camera_failed">Could not start the camera: %1$s</string>
 

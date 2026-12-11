@@ -1,0 +1,29 @@
+package com.waysense.app;
+
+/** What is in front of the user this frame, as needed for guidance. */
+final class Scene {
+
+    /** True when built from the ARCore depth map, false when guessed from boxes. */
+    public boolean fromDepth;
+
+    public boolean centreBlocked;
+    public float nearestM = Float.POSITIVE_INFINITY;
+    public float nearestLateralM;
+    public boolean leftFree = true;
+    public boolean rightFree = true;
+    /** Name of the thing in the way (from the detector), or "" if it doesn't know. */
+    public String cause = "";
+    /** Lane blocked edge to edge with nothing recognised: most likely a wall. */
+    public boolean wallLike;
+    /** Lane blocked edge to edge, but only low down: a step or kerb. */
+    public boolean stepUp;
+
+    public boolean dropOff;
+    public float dropM = Float.POSITIVE_INFINITY;
+
+    // For drawing, upright-normalised image coordinates as x,y pairs
+    public float[] obstaclePts = new float[0];
+    public int obstacleCount;
+    public float[] dropPts = new float[0];
+    public int dropCount;
+}

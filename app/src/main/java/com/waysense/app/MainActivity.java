@@ -9,11 +9,19 @@ import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraManager;
+import android.opengl.GLES20;
+import android.opengl.GLSurfaceView;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.util.Log;
+import android.view.Display;
+import android.view.Surface;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.TextView;
@@ -21,50 +29,81 @@ import android.widget.TextView;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
-import androidx.camera.core.CameraSelector;
-import androidx.camera.core.ImageAnalysis;
-import androidx.camera.core.ImageProxy;
-import androidx.camera.core.Preview;
-import androidx.camera.core.resolutionselector.AspectRatioStrategy;
-import androidx.camera.core.resolutionselector.ResolutionSelector;
-import androidx.camera.lifecycle.ProcessCameraProvider;
-import androidx.camera.view.PreviewView;
 import androidx.core.content.ContextCompat;
 
-import com.google.common.util.concurrent.ListenableFuture;
+import com.google.ar.core.ArCoreApk;
+import com.google.ar.core.Config;
+import com.google.ar.core.Frame;
+import com.google.ar.core.Session;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
-public class MainActivity extends AppCompatActivity implements BleLink.Listener {
+import javax.microedition.khronos.egl.EGLConfig;
+import javax.microedition.khronos.opengles.GL10;
 
+/**
+ * WaySense guidance. The question asked every frame is not "what is that?" but
+ * "is the floor in front of me clear and still there for the next 1.5 m?":
+ * <ul>
+ *   <li>ARCore Depth gives a distance for every pixel; {@link DepthObstacleFinder} turns it into
+ *       3D points and checks a 0.7 m wide walking lane up to 1.5 m ahead. Anything rising from the
+ *       floor blocks it (wall, desk, chair legs, a person), floor disappearing is a drop-off.</li>
+ *   <li>The belt's forward ultrasonic adds what depth misses (glass); its floor sensor adds drop-offs.</li>
+ *   <li>YOLO only gives the obstacle a name for the voice.</li>
+ * </ul>
+ */
+public class MainActivity extends AppCompatActivity implements BleLink.Listener, GLSurfaceView.Renderer {
+
+    private static final String TAG = "WaySense";
     private static final String MODEL = "yolov8n.onnx";
     private static final long HEARTBEAT_MS = 1000;
     private static final long STATUS_TIMEOUT_MS = 3000;
+    private static final long BELT_FRESH_MS = 1500;
+    private static final int ULTRASONIC_RANGE_CM = 150;
 
-    private PreviewView previewView;
+    private GLSurfaceView surfaceView;
     private OverlayView overlay;
-    private TextView beltText, distanceText, decisionText;
+    private TextView beltText, distanceText, decisionText, depthText;
     private Button guideButton, voiceButton, testButton, calibrateButton;
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService analysisExecutor = Executors.newSingleThreadExecutor();
-    private volatile YoloDetector detector;
-    private volatile boolean guiding;
-
     private BleLink ble;
     private Speaker speaker;
-    private final NavigationEngine engine = new NavigationEngine();
 
-    private NavigationEngine.Action lastSpokenAction = NavigationEngine.Action.CLEAR;
+    // ARCore (touched on the UI thread in lifecycle callbacks and on the GL thread)
+    private volatile Session session;
+    private boolean installRequested;
+    private volatile boolean depthEnabled;
+    private volatile int sensorRotation = 90;
+    private final BackgroundRenderer background = new BackgroundRenderer();
+    private final FrameGrabber grabber = new FrameGrabber();
+    private volatile boolean viewportChanged;
+    private boolean arRunning;
+    private int viewWidth, viewHeight;
+
+    // Analysis thread
+    private final ExecutorService analysisExecutor = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean busy = new AtomicBoolean(false);
+    private volatile YoloDetector detector;
+    private final YuvConverter yuv = new YuvConverter();
+    private Bitmap frameBitmap;
+    private final DepthObstacleFinder depthFinder = new DepthObstacleFinder();
+    private final BoxGroundEstimator boxEstimator = new BoxGroundEstimator();
+    private final NavigationAdvisor advisor = new NavigationAdvisor();
+    private TiltSensor tiltSensor;
+
+    private volatile boolean guiding;
+    private volatile Protocol.Status beltStatus;
     private int lastFlags;
     private boolean everConnected;
     private long lastStatusAt;
     private boolean staleWarned;
     private int lastBatteryWarning = 101;
+    private long lastPulseAt;
 
     private ActivityResultLauncher<String[]> permissionLauncher;
     private ActivityResultLauncher<Intent> enableBtLauncher;
@@ -75,19 +114,26 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener 
         setContentView(R.layout.activity_main);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
-        previewView = findViewById(R.id.preview);
+        surfaceView = findViewById(R.id.surface);
         overlay = findViewById(R.id.overlay);
         beltText = findViewById(R.id.belt_status);
         distanceText = findViewById(R.id.distances);
         decisionText = findViewById(R.id.decision);
+        depthText = findViewById(R.id.depth_status);
         guideButton = findViewById(R.id.btn_guide);
         voiceButton = findViewById(R.id.btn_voice);
         testButton = findViewById(R.id.btn_test);
         calibrateButton = findViewById(R.id.btn_calibrate);
-        previewView.setScaleType(PreviewView.ScaleType.FIT_CENTER);
+
+        surfaceView.setPreserveEGLContextOnPause(true);
+        surfaceView.setEGLContextClientVersion(2);
+        surfaceView.setEGLConfigChooser(8, 8, 8, 8, 16, 0);
+        surfaceView.setRenderer(this);
+        surfaceView.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
 
         speaker = new Speaker(this);
         ble = new BleLink(this, this);
+        tiltSensor = new TiltSensor(this);
 
         guideButton.setOnClickListener(v -> setGuiding(!guiding));
         voiceButton.setOnClickListener(v -> {
@@ -98,18 +144,12 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener 
             voiceButton.setText(mute ? R.string.voice_off : R.string.voice_on);
         });
         testButton.setOnClickListener(v -> {
-            if (!ble.isConnected()) {
-                speaker.inform(getString(R.string.belt_not_connected));
-                return;
-            }
+            if (!ble.isConnected()) { speaker.inform(getString(R.string.belt_not_connected)); return; }
             ble.send(Protocol.test());
             speaker.inform(getString(R.string.testing_spoken));
         });
         calibrateButton.setOnClickListener(v -> {
-            if (!ble.isConnected()) {
-                speaker.inform(getString(R.string.belt_not_connected));
-                return;
-            }
+            if (!ble.isConnected()) { speaker.inform(getString(R.string.belt_not_connected)); return; }
             ble.send(Protocol.calibrate());
             speaker.inform(getString(R.string.calibrate_spoken));
         });
@@ -123,7 +163,7 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener 
             try {
                 detector = new YoloDetector(this, MODEL);
             } catch (Exception e) {
-                main.post(() -> decisionText.setText(getString(R.string.model_failed, e.getMessage())));
+                Log.e(TAG, "Model load failed", e);
             }
         });
 
@@ -131,7 +171,7 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener 
         requestPermissions();
     }
 
-    // ---------------- permissions & start-up ----------------
+    // ---------------- permissions & Bluetooth ----------------
 
     private String[] neededPermissions() {
         List<String> p = new ArrayList<>();
@@ -158,8 +198,8 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener 
 
     private void onPermissionsResult() {
         if (granted(Manifest.permission.CAMERA)) {
-            startCamera();
             setGuiding(true);
+            startArIfPossible();
         } else {
             decisionText.setText(R.string.need_camera);
             speaker.inform(getString(R.string.need_camera));
@@ -182,61 +222,229 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener 
         }
     }
 
-    // ---------------- camera & detection ----------------
+    // ---------------- ARCore session ----------------
 
-    private void startCamera() {
-        ListenableFuture<ProcessCameraProvider> future = ProcessCameraProvider.getInstance(this);
-        future.addListener(() -> {
+    @Override
+    protected void onResume() {
+        super.onResume();
+        startArIfPossible();
+    }
+
+    private void startArIfPossible() {
+        if (!granted(Manifest.permission.CAMERA) || arRunning) return;
+        if (session == null) {
             try {
-                ProcessCameraProvider provider = future.get();
-                ResolutionSelector selector = new ResolutionSelector.Builder()
-                        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
-                        .build();
-                Preview preview = new Preview.Builder().setResolutionSelector(selector).build();
-                preview.setSurfaceProvider(previewView.getSurfaceProvider());
-                ImageAnalysis analysis = new ImageAnalysis.Builder()
-                        .setResolutionSelector(selector)
-                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                        .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
-                        .build();
-                analysis.setAnalyzer(analysisExecutor, this::analyze);
-                provider.unbindAll();
-                provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis);
+                ArCoreApk.InstallStatus status = ArCoreApk.getInstance().requestInstall(this, !installRequested);
+                if (status == ArCoreApk.InstallStatus.INSTALL_REQUESTED) {
+                    installRequested = true;
+                    return;
+                }
+                Session s = new Session(this);
+                Config config = new Config(s);
+                depthEnabled = s.isDepthModeSupported(Config.DepthMode.AUTOMATIC);
+                config.setDepthMode(depthEnabled ? Config.DepthMode.AUTOMATIC : Config.DepthMode.DISABLED);
+                config.setPlaneFindingMode(Config.PlaneFindingMode.HORIZONTAL);
+                config.setFocusMode(Config.FocusMode.AUTO);
+                config.setLightEstimationMode(Config.LightEstimationMode.DISABLED);
+                config.setUpdateMode(Config.UpdateMode.LATEST_CAMERA_IMAGE);
+                s.configure(config);
+                sensorRotation = computeRotation(s.getCameraConfig().getCameraId());
+                session = s;
             } catch (Exception e) {
-                decisionText.setText(getString(R.string.camera_failed, e.getMessage()));
+                Log.e(TAG, "ARCore unavailable", e);
+                depthText.setText(getString(R.string.arcore_missing, e.getClass().getSimpleName()));
+                return;
             }
-        }, ContextCompat.getMainExecutor(this));
-    }
-
-    private void analyze(ImageProxy image) {
+        }
         try {
-            YoloDetector d = detector;
-            if (!guiding || d == null) return;
-            Bitmap bmp = image.toBitmap();
-            int rotation = image.getImageInfo().getRotationDegrees();
-            YoloDetector.Result r = d.detect(bmp, rotation);
-            main.post(() -> onDetections(r));
-        } catch (Exception ignored) {
-            // A bad frame is simply skipped.
-        } finally {
-            image.close();
+            session.resume();
+        } catch (Exception e) {
+            Log.e(TAG, "Camera not available", e);
+            depthText.setText(R.string.camera_busy);
+            session = null;
+            return;
+        }
+        surfaceView.onResume();
+        tiltSensor.start();
+        arRunning = true;
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        tiltSensor.stop();
+        if (session != null && arRunning) {
+            surfaceView.onPause();
+            session.pause();
+        }
+        arRunning = false;
+    }
+
+    /** Clockwise rotation that turns the camera image upright on a portrait screen. */
+    private int computeRotation(String cameraId) {
+        try {
+            CameraManager cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+            Integer o = cm.getCameraCharacteristics(cameraId).get(CameraCharacteristics.SENSOR_ORIENTATION);
+            int displayDeg = 90 * displayRotation();
+            return o == null ? 90 : (o - displayDeg + 360) % 360;
+        } catch (Exception e) {
+            return 90;
         }
     }
 
-    private void onDetections(YoloDetector.Result r) {
-        if (!guiding) return;
-        long now = System.currentTimeMillis();
-        engine.onDetections(r.detections);
-        NavigationEngine.Decision d = engine.decide(now);
-        List<Detection> shown = new ArrayList<>();
-        for (Detection det : r.detections) if (!NavigationEngine.isOwnBody(det)) shown.add(det);
-        overlay.update(shown, r.frameWidth, r.frameHeight, d);
-        renderDecision(d);
-        speakDecision(d);
-        if (ble.isConnected()) {
-            String cmd = engine.hapticCommand(d, now);
-            if (cmd != null) ble.send(cmd);
+    @SuppressWarnings("deprecation")
+    private int displayRotation() {
+        Display display = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                ? getDisplay() : getWindowManager().getDefaultDisplay();
+        return display == null ? Surface.ROTATION_0 : display.getRotation();
+    }
+
+    // ---------------- GL thread ----------------
+
+    @Override
+    public void onSurfaceCreated(GL10 gl, EGLConfig config) {
+        GLES20.glClearColor(0f, 0f, 0f, 1f);
+        background.createOnGlThread();
+    }
+
+    @Override
+    public void onSurfaceChanged(GL10 gl, int width, int height) {
+        GLES20.glViewport(0, 0, width, height);
+        viewWidth = width;
+        viewHeight = height;
+        viewportChanged = true;
+    }
+
+    @Override
+    public void onDrawFrame(GL10 gl) {
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
+        Session s = session;
+        if (s == null) return;
+        try {
+            if (viewportChanged) {
+                s.setDisplayGeometry(displayRotation(), viewWidth, viewHeight);
+                viewportChanged = false;
+            }
+            s.setCameraTextureName(background.getTextureId());
+            Frame frame = s.update();
+            background.draw(frame);
+            if (guiding && detector != null && busy.compareAndSet(false, true)) {
+                FrameData fd = grabber.grab(s, frame, depthEnabled, sensorRotation, viewWidth, viewHeight);
+                if (fd == null) busy.set(false);
+                else analysisExecutor.execute(() -> analyze(fd));
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "Frame update failed", t);
+            busy.set(false);
         }
+    }
+
+    // ---------------- analysis thread ----------------
+
+    private void analyze(FrameData fd) {
+        try {
+            YoloDetector det = detector;
+            if (!guiding || det == null) return;
+            frameBitmap = yuv.toBitmap(fd, frameBitmap);
+            List<Detection> all = det.detect(frameBitmap, fd.rotation).detections;
+            List<Detection> detections = new ArrayList<>();
+            for (Detection d : all) if (!d.isOwnBody()) detections.add(d);
+
+            Scene scene;
+            if (fd.hasDepth) {
+                scene = depthFinder.process(fd);
+                depthFinder.label(scene, detections);
+            } else {
+                scene = boxEstimator.process(detections, fallbackGeometry(fd));
+            }
+            long nowWall = System.currentTimeMillis();
+            fuseBelt(scene, nowWall);
+
+            ViewMapping mapping = new ViewMapping(fd);
+            NavigationAdvisor.Advice advice = advisor.update(scene, SystemClock.elapsedRealtime());
+            String haptic = ble.isConnected() ? hapticFor(advice, nowWall) : null;
+
+            final int depthState = fd.hasDepth ? R.string.depth_ok
+                    : !depthEnabled ? R.string.depth_unsupported
+                    : fd.tracking ? R.string.depth_warming : R.string.depth_move;
+            final boolean floorFound = !Float.isNaN(fd.floorY);
+            runOnUiThread(() -> {
+                if (!guiding) return;
+                overlay.setResults(detections, scene, mapping, advice.action != NavigationAdvisor.Action.CLEAR);
+                decisionText.setText(advice.text);
+                decisionText.setTextColor(advice.urgent ? Color.rgb(255, 82, 82) : Color.WHITE);
+                depthText.setText(getString(R.string.depth_line, getString(depthState),
+                        getString(floorFound ? R.string.floor_found : R.string.floor_assumed)));
+                if (advice.speak != null) speaker.announce(advice.speak, advice.urgent || advice.dropOff);
+                if (haptic != null) ble.send(haptic);
+            });
+        } catch (Exception e) {
+            Log.e(TAG, "Analysis failed", e);
+        } finally {
+            busy.set(false);
+        }
+    }
+
+    /**
+     * Adds the belt's sensors to what the camera saw. The forward ultrasonic sees glass, which
+     * depth cannot; the belt's floor sensor is a second opinion on drop-offs.
+     */
+    private void fuseBelt(Scene scene, long now) {
+        Protocol.Status st = beltStatus;
+        if (st == null || now - st.receivedAt > BELT_FRESH_MS) return;
+        if (st.has(Protocol.FLAG_DROP)) {
+            scene.dropOff = true;
+            scene.dropM = Math.min(scene.dropM, 1.2f);
+        }
+        int fwd = st.forwardCm;
+        if (!st.has(Protocol.FLAG_FWD_BLOCKED) && fwd >= 20 && fwd < ULTRASONIC_RANGE_CM) {
+            float m = fwd / 100f;
+            if (!scene.centreBlocked || m < scene.nearestM) scene.nearestM = m;
+            if (!scene.centreBlocked) scene.nearestLateralM = 0f;
+            scene.centreBlocked = true;
+        }
+    }
+
+    /** Vibration for the current advice: same patterns as before (see PROTOCOL.md). */
+    private String hapticFor(NavigationAdvisor.Advice a, long now) {
+        switch (a.action) {
+            case GO_LEFT:
+            case GO_RIGHT: {
+                if (now - lastPulseAt < 800) return null;
+                lastPulseAt = now;
+                int strength = a.urgent ? 120 : 80;
+                return a.action == NavigationAdvisor.Action.GO_LEFT
+                        ? Protocol.vibrate(strength, 0, 0, 250) : Protocol.vibrate(0, 0, strength, 250);
+            }
+            case STOP:
+                if (a.dropOff) {                       // floor ends: all three, hard and fast
+                    if (now - lastPulseAt < 300) return null;
+                    lastPulseAt = now;
+                    return Protocol.vibrate(127, 127, 127, 150);
+                }
+                if (now - lastPulseAt < 900) return null;
+                lastPulseAt = now;
+                return Protocol.vibrate(0, 120, 0, 600);
+            default:
+                return null;
+        }
+    }
+
+    /** Floor model for the no-depth fallback: tilt from ARCore if tracking, else the gravity sensor. */
+    private Geometry fallbackGeometry(FrameData fd) {
+        float pitchRad;
+        float height = DepthObstacleFinder.DEFAULT_CAMERA_HEIGHT_M;
+        if (fd.tracking) {
+            float m9 = Math.max(-1f, Math.min(1f, fd.pose[9]));
+            pitchRad = (float) Math.asin(m9);
+            if (!Float.isNaN(fd.floorY)) height = fd.pose[13] - fd.floorY;
+        } else {
+            pitchRad = (float) Math.toRadians(tiltSensor.pitchDeg());
+        }
+        float tanX = (fd.width / 2f) / fd.fx;
+        float tanY = (fd.height / 2f) / fd.fy;
+        boolean swap = fd.rotation == 90 || fd.rotation == 270;
+        return new Geometry(height, pitchRad, swap ? tanY : tanX, swap ? tanX : tanY);
     }
 
     // ---------------- guiding on/off ----------------
@@ -250,9 +458,7 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener 
             main.post(heartbeat);
             speaker.inform(getString(R.string.guiding_on_spoken));
         } else {
-            overlay.clear();
             decisionText.setText(R.string.paused);
-            lastSpokenAction = NavigationEngine.Action.CLEAR;
             speaker.inform(getString(R.string.guiding_off_spoken));
         }
     }
@@ -287,6 +493,7 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener 
             speaker.inform(getString(R.string.belt_connected_spoken));
         } else if (state == BleLink.State.DISCONNECTED && everConnected) {
             everConnected = false;
+            beltStatus = null;
             distanceText.setText(R.string.no_data);
             speaker.urgent(getString(R.string.belt_lost_spoken));
         } else if (state == BleLink.State.BLUETOOTH_OFF) {
@@ -308,62 +515,23 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener 
     public void onStatus(Protocol.Status s) {
         lastStatusAt = s.receivedAt;
         staleWarned = false;
-        engine.onStatus(s);
+        beltStatus = s;
         distanceText.setText(getString(R.string.distances,
                 s.has(Protocol.FLAG_FWD_BLOCKED) ? getString(R.string.blocked) : formatCm(s.forwardCm),
                 formatCm(s.floorCm),
                 s.baseCm > 0 ? s.baseCm + " cm" : getString(R.string.not_set)));
-
         int rising = s.flags & ~lastFlags;
         lastFlags = s.flags;
-        if ((rising & Protocol.FLAG_DROP) != 0) {
-            speaker.urgent(getString(R.string.drop_spoken));
-        } else if ((rising & Protocol.FLAG_STEP) != 0) {
-            speaker.say(getString(R.string.step_spoken));
-        }
+        // Drop-off speech comes from the advisor (it includes the belt's drop flag), not from here.
         if ((rising & Protocol.FLAG_SENSOR_FAULT) != 0) speaker.say(getString(R.string.sensor_fault_spoken));
-        if ((rising & Protocol.FLAG_FWD_BLOCKED) != 0) speaker.say(getString(R.string.fwd_blocked_spoken));
         if ((rising & Protocol.FLAG_DRIVER_MISSING) != 0) speaker.say(getString(R.string.motor_fault_spoken));
-        if (s.has(Protocol.FLAG_DROP)) decisionText.setText(R.string.drop_text);
+        if ((rising & Protocol.FLAG_FWD_BLOCKED) != 0) speaker.say(getString(R.string.fwd_blocked_spoken));
     }
 
     private String formatCm(int cm) {
         if (cm == Protocol.NO_ECHO) return getString(R.string.clear_range);
         if (cm == Protocol.FAULT) return getString(R.string.fault);
         return cm + " cm";
-    }
-
-    // ---------------- speech & text ----------------
-
-    private void renderDecision(NavigationEngine.Decision d) {
-        if (lastFlags != 0 && (lastFlags & Protocol.FLAG_DROP) != 0) return; // drop-off text stays
-        String what = d.label != null ? d.label : getString(R.string.obstacle);
-        switch (d.action) {
-            case LEFT: decisionText.setText(getString(R.string.go_left_text, what)); break;
-            case RIGHT: decisionText.setText(getString(R.string.go_right_text, what)); break;
-            case STOP: decisionText.setText(getString(R.string.stop_text, what)); break;
-            default: decisionText.setText(R.string.clear_text);
-        }
-    }
-
-    private void speakDecision(NavigationEngine.Decision d) {
-        if (d.action == lastSpokenAction) return;
-        String what = d.label != null ? d.label : getString(R.string.obstacle);
-        String dist = distancePhrase(d.forwardCm);
-        switch (d.action) {
-            case LEFT: speaker.say(getString(R.string.go_left_spoken, what)); break;
-            case RIGHT: speaker.say(getString(R.string.go_right_spoken, what)); break;
-            case STOP: speaker.urgent(getString(R.string.stop_spoken, what, dist)); break;
-            default:
-                if (lastSpokenAction != NavigationEngine.Action.CLEAR) speaker.say(getString(R.string.clear_spoken));
-        }
-        lastSpokenAction = d.action;
-    }
-
-    private String distancePhrase(int cm) {
-        if (cm < 0) return "";
-        if (cm < 100) return getString(R.string.under_a_metre);
-        return String.format(Locale.getDefault(), getString(R.string.about_metres), cm / 100f);
     }
 
     private void renderBelt(BleLink.State state) {
@@ -434,6 +602,10 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener 
         main.removeCallbacksAndMessages(null);
         ble.stop();
         speaker.shutdown();
+        if (session != null) {
+            session.close();
+            session = null;
+        }
         analysisExecutor.execute(() -> {
             YoloDetector d = detector;
             detector = null;
