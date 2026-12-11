@@ -32,7 +32,9 @@ import ai.onnxruntime.TensorInfo;
  */
 final class YoloDetector implements AutoCloseable {
 
-    private static final float CONF_THRESHOLD = 0.40f;
+    // Test video: one-off false objects (microwave, bed, umbrella on an empty floor) were all below 0.6.
+    private static final float CONF_THRESHOLD = 0.55f;
+    private static final float PERSON_THRESHOLD = 0.45f;   // people are the model's most reliable class
     private static final float IOU_THRESHOLD = 0.45f;
     private static final int MAX_CANDIDATES = 150;
 
@@ -160,7 +162,7 @@ final class YoloDetector implements AutoCloseable {
                 float v = output[(4 + c) * n + i];
                 if (v > best) { best = v; bestCls = c; }
             }
-            if (bestCls < 0 || best < CONF_THRESHOLD) continue;
+            if (bestCls < 0 || best < ("person".equals(labels[bestCls]) ? PERSON_THRESHOLD : CONF_THRESHOLD)) continue;
             float cx = output[i], cy = output[n + i], bw = output[2 * n + i], bh = output[3 * n + i];
             RectF box = new RectF(
                     clamp(((cx - bw / 2f) - padX) / scale / uw),

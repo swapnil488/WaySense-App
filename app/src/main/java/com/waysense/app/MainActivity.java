@@ -228,7 +228,9 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener 
         long now = System.currentTimeMillis();
         engine.onDetections(r.detections);
         NavigationEngine.Decision d = engine.decide(now);
-        overlay.update(r.detections, r.frameWidth, r.frameHeight, d);
+        List<Detection> shown = new ArrayList<>();
+        for (Detection det : r.detections) if (!NavigationEngine.isOwnBody(det)) shown.add(det);
+        overlay.update(shown, r.frameWidth, r.frameHeight, d);
         renderDecision(d);
         speakDecision(d);
         if (ble.isConnected()) {
@@ -298,12 +300,18 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener 
     }
 
     @Override
+    public void onCalibration(boolean ok, int floorCm) {
+        speaker.inform(ok ? getString(R.string.calibrated_spoken, floorCm) : getString(R.string.calibration_failed_spoken));
+    }
+
+    @Override
     public void onStatus(Protocol.Status s) {
         lastStatusAt = s.receivedAt;
         staleWarned = false;
         engine.onStatus(s);
         distanceText.setText(getString(R.string.distances,
-                formatCm(s.forwardCm), formatCm(s.floorCm),
+                s.has(Protocol.FLAG_FWD_BLOCKED) ? getString(R.string.blocked) : formatCm(s.forwardCm),
+                formatCm(s.floorCm),
                 s.baseCm > 0 ? s.baseCm + " cm" : getString(R.string.not_set)));
 
         int rising = s.flags & ~lastFlags;
@@ -314,6 +322,7 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener 
             speaker.say(getString(R.string.step_spoken));
         }
         if ((rising & Protocol.FLAG_SENSOR_FAULT) != 0) speaker.say(getString(R.string.sensor_fault_spoken));
+        if ((rising & Protocol.FLAG_FWD_BLOCKED) != 0) speaker.say(getString(R.string.fwd_blocked_spoken));
         if ((rising & Protocol.FLAG_DRIVER_MISSING) != 0) speaker.say(getString(R.string.motor_fault_spoken));
         if (s.has(Protocol.FLAG_DROP)) decisionText.setText(R.string.drop_text);
     }

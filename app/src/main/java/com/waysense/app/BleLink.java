@@ -41,6 +41,7 @@ final class BleLink {
         void onLinkState(State state);
         void onStatus(Protocol.Status status);
         void onHello(String firmware);
+        void onCalibration(boolean ok, int floorCm);
     }
 
     private static final long SCAN_WINDOW_MS = 12_000;
@@ -325,6 +326,11 @@ final class BleLink {
         if (line.startsWith("S,")) {
             Protocol.Status s = Protocol.Status.parse(line, System.currentTimeMillis());
             if (s != null) listener.onStatus(s);
+        } else if (line.startsWith("C,")) {
+            String[] p = line.split(",");
+            int cm = 0;
+            try { if (p.length > 2) cm = Integer.parseInt(p[2].trim()); } catch (NumberFormatException ignored) { }
+            listener.onCalibration(p.length > 1 && "ok".equals(p[1]), cm);
         } else if (line.startsWith("H,")) {
             String[] p = line.split(",");
             listener.onHello(p.length > 2 ? p[2] : "?");

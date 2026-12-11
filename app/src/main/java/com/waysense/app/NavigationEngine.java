@@ -59,6 +59,7 @@ final class NavigationEngine {
     }
 
     private final float[] smooth = new float[3];
+    private List<Detection> previous = java.util.Collections.emptyList();
     private String mainLabel;
     private Protocol.Status status;
     private Action last = Action.CLEAR;
@@ -68,7 +69,12 @@ final class NavigationEngine {
         float[] raw = new float[3];
         float bestCentre = 0f;
         String best = null;
+        List<Detection> prev = previous;
+        previous = dets;
         for (Detection d : dets) {
+            if (isOwnBody(d)) continue;
+            // Must also have been seen in the previous frame: one-frame flickers are ignored.
+            if (!seenBefore(d, prev)) continue;
             RectF b = d.box;
             Float wObj = CLASS_WEIGHT.get(d.label);
             float weight = wObj == null ? 0.7f : wObj;
@@ -89,6 +95,29 @@ final class NavigationEngine {
             smooth[s] = SMOOTHING * smooth[s] + (1 - SMOOTHING) * clamp(raw[s], 0f, 1f);
         }
         mainLabel = best;
+    }
+
+    /**
+     * The phone looks down, so the wearer's own feet / legs show up as a "person" in the lower part
+     * of the frame (seen in the test video). A real person ahead reaches well above the middle.
+     */
+    static boolean isOwnBody(Detection d) {
+        return "person".equals(d.label) && d.box.top > 0.5f;
+    }
+
+    private static boolean seenBefore(Detection d, List<Detection> prev) {
+        for (Detection p : prev) {
+            if (p.cls == d.cls && iou(p.box, d.box) > 0.25f) return true;
+        }
+        return false;
+    }
+
+    private static float iou(RectF a, RectF b) {
+        float ix = Math.max(0f, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+        float iy = Math.max(0f, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+        float inter = ix * iy;
+        float union = a.width() * a.height() + b.width() * b.height() - inter;
+        return union <= 0f ? 0f : inter / union;
     }
 
     void onStatus(Protocol.Status s) { status = s; }

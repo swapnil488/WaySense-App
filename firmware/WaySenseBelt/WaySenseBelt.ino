@@ -19,7 +19,7 @@
 #include <Preferences.h>
 #include <BLE.h>          // ESP32 Arduino core 4.x BLE library
 
-#define FW_VERSION "1"
+#define FW_VERSION "2"
 
 // ---------------- pins & addresses ----------------
 const int TRIG_FWD = 25, ECHO_FWD = 34;
@@ -30,12 +30,15 @@ enum { M_LEFT = 0, M_CENTRE = 1, M_RIGHT = 2 };
 // ---------------- protocol ----------------
 // BLEStream = Nordic UART Service: 6e400001 service, 6e400002 phone writes, 6e400003 we notify
 const int NO_ECHO = -1, FAULT = -2;
-const int FLAG_DROP = 1, FLAG_NEAR = 2, FLAG_DRIVER_MISSING = 4, FLAG_SENSOR_FAULT = 8, FLAG_STEP = 16;
+const int FLAG_DROP = 1, FLAG_NEAR = 2, FLAG_DRIVER_MISSING = 4, FLAG_SENSOR_FAULT = 8, FLAG_STEP = 16,
+          FLAG_FWD_BLOCKED = 32;   // forward sensor keeps reading < MIN_VALID_CM (something on it)
+const int MIN_VALID_CM = 20;       // closer readings are the sensor seeing its own mount, clothes or hand
+const int MAX_VALID_CM = 400;
 
 // ---------------- settings (phone can change near/drop with "K") ----------------
 int nearCm = 100;     // forward obstacle closer than this = near
-int dropCm = 25;      // floor this much deeper than normal = drop-off
-int stepCm = 20;      // floor this much shallower than normal = step / low obstacle
+int dropCm = 30;      // floor this much deeper than normal = drop-off
+int stepCm = 25;      // floor this much shallower than normal = step / low obstacle
 int baseCm = 0;       // normal floor distance (0 = not calibrated yet)
 
 // ---------------- state ----------------
@@ -49,7 +52,6 @@ int cmdCount = 0;
 
 int fwdCm = NO_ECHO, floorCm = NO_ECHO;
 int flags = 0;
-int dropCount = 0, clearCount = 0, stepCount = 0, stepClear = 0;
 bool driverOk[3] = {false, false, false};
 uint8_t level[3] = {255, 255, 255};       // last RTP level written (255 = unknown)
 
@@ -58,11 +60,11 @@ unsigned long vibrateUntil = 0;            // phone "V"
 uint8_t vibrateLevel[3] = {0, 0, 0};
 unsigned long testStartedAt = 0;           // "T"
 bool testing = false;
-int calibrateLeft = 0;                     // "C": readings still to collect
-int calSamples[10];
+bool calibrating = false;                  // "C" from the phone, or first start-up
+bool calFromPhone = false;
+unsigned long calibrateStarted = 0;
+int calSamples[12];
 int calN = 0;
-int bootSamples[10];
-int bootN = 0;
 
 // =====================================================================
 //  Haptic drivers
@@ -115,6 +117,8 @@ void checkDrivers() {
 // =====================================================================
 //  Ultrasonic sensors
 // =====================================================================
+void notify(const String &line);
+
 int readSensor(int trig, int echo) {
   if (digitalRead(echo) == HIGH) return FAULT;   // should idle LOW
   digitalWrite(trig, LOW);  delayMicroseconds(2);
@@ -125,50 +129,86 @@ int readSensor(int trig, int echo) {
   return (int)(us / 58);
 }
 
-// median of the last 3 readings per sensor, so one odd echo doesn't trigger alerts
-int hist[2][3] = {{NO_ECHO, NO_ECHO, NO_ECHO}, {NO_ECHO, NO_ECHO, NO_ECHO}};
-int median3(int s, int v) {
-  hist[s][0] = hist[s][1]; hist[s][1] = hist[s][2]; hist[s][2] = v;
-  int a = hist[s][0], b = hist[s][1], c = hist[s][2];
-  if (v == FAULT) return FAULT;
-  // treat "no echo" as very far for ordering
-  int A = a < 0 ? 10000 : a, B = b < 0 ? 10000 : b, C = c < 0 ? 10000 : c;
-  int m = max(min(A, B), min(max(A, B), C));
-  return m >= 10000 ? NO_ECHO : m;
+int sortedMedian(int *v, int n) {
+  int t[16];
+  for (int i = 0; i < n; i++) t[i] = v[i];
+  for (int i = 1; i < n; i++) { int x = t[i], j = i - 1; while (j >= 0 && t[j] > x) { t[j + 1] = t[j]; j--; } t[j + 1] = x; }
+  return t[n / 2];
 }
 
-int medianOf(int *v, int n) {
-  for (int i = 1; i < n; i++) { int x = v[i], j = i - 1; while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; j--; } v[j + 1] = x; }
-  return v[n / 2];
-}
-
-void saveBase(int b) {
-  baseCm = b;
-  prefs.putInt("base", b);
-  Serial.printf("base %d cm\n", b);
-}
-
-void updateFloor(int f) {
-  floorCm = f;
-  // Calibration ("C" from the phone, or first start-up with no saved value)
-  if (f > 0 && calibrateLeft > 0) {
-    calSamples[calN++] = f;
-    if (--calibrateLeft == 0) saveBase(medianOf(calSamples, calN));
-  } else if (f > 0 && baseCm == 0 && bootN < 10) {
-    bootSamples[bootN++] = f;
-    if (bootN == 10) saveBase(medianOf(bootSamples, bootN));
+// ---------- forward sensor ----------
+// Keeps the last 8 raw readings. Readings under 20 cm are not trusted (in the test video the forward
+// sensor sat at 3-16 cm for minutes with nothing in front of it); if most recent readings are like
+// that, the sensor is reported as blocked instead of shouting "stop" forever.
+int fwdRaw[8]; int fwdPos = 0; bool fwdFull = false;
+void updateForward(int raw) {
+  fwdRaw[fwdPos] = raw; fwdPos = (fwdPos + 1) % 8; if (fwdPos == 0) fwdFull = true;
+  int n = fwdFull ? 8 : fwdPos;
+  int valid[8], nv = 0, tooClose = 0, faults = 0;
+  for (int i = 0; i < n; i++) {
+    int r = fwdRaw[i];
+    if (r == FAULT) faults++;
+    else if (r > 0 && r < MIN_VALID_CM) tooClose++;
+    else if (r >= MIN_VALID_CM && r <= MAX_VALID_CM) valid[nv++] = r;
   }
-  if (baseCm == 0) { flags &= ~(FLAG_DROP | FLAG_STEP); return; }
+  if (faults > n / 2) { fwdCm = FAULT; flags &= ~(FLAG_NEAR | FLAG_FWD_BLOCKED); return; }
+  if (fwdFull && tooClose >= 6) flags |= FLAG_FWD_BLOCKED; else if (tooClose <= 2) flags &= ~FLAG_FWD_BLOCKED;
+  // need 3 agreeing readings before reporting something: one stray echo is ignored
+  fwdCm = nv >= 3 ? sortedMedian(valid, nv) : NO_ECHO;
+  if (fwdCm > 0 && fwdCm < nearCm) flags |= FLAG_NEAR; else flags &= ~FLAG_NEAR;
+}
 
-  bool deeper = (f == NO_ECHO) || (f > 0 && f > baseCm + dropCm);
-  if (deeper) { dropCount++; clearCount = 0; } else if (f != FAULT) { clearCount++; dropCount = 0; }
-  if (dropCount >= 2) flags |= FLAG_DROP;
-  if (clearCount >= 3) flags &= ~FLAG_DROP;
+// ---------- floor sensor ----------
+// Shiny tiles often bounce the pulse away (no echo) when the sensor looks at the floor at a shallow
+// angle; that is NOT a drop-off (in the test video it caused most of the false alarms). A drop needs
+// at least 4 of the last 6 real readings to be much deeper than the normal floor.
+int floorRaw[6]; int floorPos = 0; bool floorFull = false;
+int floorValidCount = 0;
 
-  bool shallower = f > 0 && f < baseCm - stepCm;
-  if (shallower) { stepCount++; stepClear = 0; } else { stepClear++; stepCount = 0; }
-  if (stepCount >= 2) flags |= FLAG_STEP;
-  if (stepClear >= 3) flags &= ~FLAG_STEP;
+void startCalibration(bool fromPhone) {
+  calibrating = true; calFromPhone = fromPhone; calibrateStarted = millis(); calN = 0;
+}
+
+void finishCalibration(bool ok, int value) {
+  calibrating = false;
+  if (ok) { baseCm = value; prefs.putInt("base2", value); }
+  Serial.printf(ok ? "base %d cm\n" : "calibration failed\n", value);
+  if (ok || calFromPhone) notify(ok ? "C,ok," + String(value) + "\n" : String("C,fail\n"));
+}
+
+void updateFloor(int raw) {
+  bool valid = raw >= MIN_VALID_CM && raw <= MAX_VALID_CM;
+  if (raw == FAULT) { floorCm = FAULT; return; }
+
+  if (calibrating) {
+    if (valid && calN < 12) calSamples[calN++] = raw;
+    if (calN == 12) {
+      int med = sortedMedian(calSamples, 12);
+      int close = 0;                                   // readings within 15 cm of the median
+      for (int i = 0; i < 12; i++) if (abs(calSamples[i] - med) <= 15) close++;
+      if (close >= 10 && med >= 50 && med <= 300) finishCalibration(true, med);
+      else calN = 0;                                   // too unsteady: keep trying
+    }
+    if (millis() - calibrateStarted > 8000) finishCalibration(false, 0);
+  }
+
+  if (!valid) { floorCm = raw > 0 && raw < MIN_VALID_CM ? floorCm : NO_ECHO; return; }
+  floorRaw[floorPos] = raw; floorPos = (floorPos + 1) % 6; if (floorPos == 0) floorFull = true;
+  int n = floorFull ? 6 : floorPos;
+  floorCm = sortedMedian(floorRaw, n);
+  if (baseCm == 0 || n < 6) { flags &= ~(FLAG_DROP | FLAG_STEP); return; }
+
+  int deeper = 0, shallower = 0, normal = 0;
+  for (int i = 0; i < 6; i++) {
+    if (floorRaw[i] > baseCm + dropCm) deeper++;
+    else if (floorRaw[i] < baseCm - stepCm) shallower++;
+    else normal++;
+  }
+  bool latestDeeper = raw > baseCm + dropCm;
+  if (deeper >= 4 && latestDeeper) flags |= FLAG_DROP;
+  else if (normal >= 3 || shallower >= 3) flags &= ~FLAG_DROP;
+  if (shallower >= 4 && raw < baseCm - stepCm) flags |= FLAG_STEP;
+  else if (normal >= 3 || deeper >= 3) flags &= ~FLAG_STEP;
 }
 
 // =====================================================================
@@ -218,7 +258,7 @@ void handleCommand(const char *t) {
       testing = true; testStartedAt = now;
       break;
     case 'C':
-      calibrateLeft = 10; calN = 0;
+      startCalibration(true);
       break;
     case 'K': {
       int n = 0, d = 0;
@@ -291,7 +331,8 @@ void setup() {
   checkDrivers();
 
   prefs.begin("waysense", false);
-  baseCm = prefs.getInt("base", 0);
+  baseCm = prefs.getInt("base2", 0);          // v1's saved value was unreliable, so it is not reused
+  if (baseCm == 0) startCalibration(false);   // first start: learn the normal floor
   nearCm = prefs.getInt("near", nearCm);
   dropCm = prefs.getInt("drop", dropCm);
 
@@ -322,15 +363,17 @@ void loop() {
   if (now - lastSensor >= 40) {
     lastSensor = now;
     if (readFloorNext) {
-      updateFloor(median3(1, readSensor(TRIG_FLOOR, ECHO_FLOOR)));
+      updateFloor(readSensor(TRIG_FLOOR, ECHO_FLOOR));
     } else {
-      fwdCm = median3(0, readSensor(TRIG_FWD, ECHO_FWD));
-      if (fwdCm > 0 && fwdCm < nearCm) flags |= FLAG_NEAR; else flags &= ~FLAG_NEAR;
+      updateForward(readSensor(TRIG_FWD, ECHO_FWD));
     }
     readFloorNext = !readFloorNext;
     bool fault = fwdCm == FAULT || floorCm == FAULT;
     flags = fault ? (flags | FLAG_SENSOR_FAULT) : (flags & ~FLAG_SENSOR_FAULT);
   }
+
+  // Not calibrated yet (wearer kept moving): quietly try again every 10 s.
+  if (baseCm == 0 && !calibrating && now - calibrateStarted > 10000) startCalibration(false);
 
   if (now - lastDriverCheck >= 2000) { lastDriverCheck = now; checkDrivers(); }
 

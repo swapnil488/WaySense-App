@@ -26,6 +26,7 @@
     <string name="not_set">not set</string>
     <string name="clear_range">clear</string>
     <string name="fault">fault</string>
+    <string name="blocked">blocked</string>
     <string name="obstacle">obstacle</string>
 
     <string name="clear_text">Path clear</string>
@@ -57,6 +58,9 @@
     <string name="step_spoken">Step or low obstacle ahead</string>
     <string name="sensor_fault_spoken">Belt sensor problem</string>
     <string name="motor_fault_spoken">Vibration motor problem</string>
+    <string name="fwd_blocked_spoken">Forward sensor is blocked. Check nothing is in front of it.</string>
+    <string name="calibrated_spoken">Floor calibrated, %1$d centimetres</string>
+    <string name="calibration_failed_spoken">Floor calibration failed. Stand still, look ahead and try again.</string>
     <string name="battery_low_spoken">Phone battery low, %1$d percent</string>
     <string name="under_a_metre">, under one metre</string>
     <string name="about_metres">, about %1$.1f metres</string>

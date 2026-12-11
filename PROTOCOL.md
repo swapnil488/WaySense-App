@@ -16,10 +16,11 @@ The ESP32 advertises as **`WaySense`**. All messages are short ASCII lines endin
 |---|---|
 | `H,WaySense,<fw>` | Hello, sent right after the phone subscribes. `<fw>` = firmware version number |
 | `S,<fwd>,<floor>,<flags>,<base>` | Status, 5 times a second |
+| `C,ok,<cm>` / `C,fail` | Result of a floor calibration started by the phone (`ok` also sent after the automatic one) |
 
-* `<fwd>` / `<floor>`: distance in cm. `-1` = no echo (nothing within range), `-2` = sensor fault (ECHO stuck high).
+* `<fwd>` / `<floor>`: distance in cm. `-1` = no echo or no trustworthy reading (readings under 20 cm are ignored), `-2` = sensor fault (ECHO stuck high).
 * `<base>`: calibrated normal floor distance in cm (0 = not calibrated yet).
-* `<flags>` bits: `1` drop-off ahead · `2` forward obstacle near · `4` motor driver missing · `8` sensor fault · `16` step / low obstacle on the floor path.
+* `<flags>` bits: `1` drop-off ahead · `2` forward obstacle near · `4` motor driver missing · `8` sensor fault · `16` step / low obstacle on the floor path · `32` forward sensor blocked (keeps reading under 20 cm).
 
 ## Phone → ESP32
 
@@ -28,11 +29,11 @@ The ESP32 advertises as **`WaySense`**. All messages are short ASCII lines endin
 | `A` | Heartbeat, about once a second while the phone is guiding. While heartbeats are fresh (< 2.5 s) the ESP32 leaves forward-obstacle feedback to the phone. |
 | `V,<l>,<c>,<r>,<ms>` | Vibrate Left/Centre/Right at strength 0–127 for `<ms>` milliseconds (max 1500), then stop. |
 | `T` | Test: buzz Left, Centre, Right in turn. |
-| `C` | Calibrate the floor: take the current floor distance as normal (stand still, looking ahead). Saved on the ESP32. |
+| `C` | Calibrate the floor: needs 12 steady readings within 8 s (stand still, looking ahead). Saved on the ESP32; answered with `C,ok,<cm>` or `C,fail`. |
 | `K,<near>,<drop>` | Thresholds in cm: forward "near" distance, and how much deeper than normal the floor must be to count as a drop-off. |
 
 ## Who decides what
 
-* **ESP32 alone (always on, works without the phone):** drop-off ahead → all three motors pulse hard; this overrides everything. Step / low obstacle → two short centre pulses.
+* **ESP32 alone (always on, works without the phone):** drop-off ahead (4 of the last 6 floor readings > normal + 30 cm; "no echo" never counts, shiny floors cause it) → all three motors pulse hard; this overrides everything. Step / low obstacle → two short centre pulses.
 * **ESP32 alone when no phone heartbeat:** forward obstacle closer than `<near>` → centre motor pulses, faster as it gets closer.
 * **Phone (when connected):** camera + YOLOv8n + forward distance decide the direction: **left motor = move left, right motor = move right, long centre buzz = stop**. Silence = path clear.
