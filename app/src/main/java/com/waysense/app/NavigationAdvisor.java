@@ -23,16 +23,19 @@ class NavigationAdvisor {
     public static final float HALF_LANE_M = 0.35f;   // walking lane = body width + margin
     public static final float SIDE_LANE_M = 0.70f;  // room needed beside the obstacle to step around it
 
-    // Timing (ms)
-    private static final long HAZARD_WINDOW = 600;      // hazard must dominate this window...
+    // Timing (ms). Slow enough for a person to feel / hear an instruction and act on it before it
+    // changes: a new instruction must be steady for most of a second, and then stays for at least
+    // MIN_DWELL unless something more dangerous appears.
+    private static final long HAZARD_WINDOW = 900;      // hazard must dominate this window...
     private static final float HAZARD_FRACTION = 0.7f;  // ...by this share of frames
-    private static final long HAZARD_HOLD = 400;        // ...and have been seen for at least this long
-    private static final long HAZARD_HOLD_URGENT = 250;
-    private static final long CLEAR_WINDOW = 1500;      // clear must hold this long...
+    private static final long HAZARD_HOLD = 700;        // ...and have been seen for at least this long
+    private static final long HAZARD_HOLD_URGENT = 300;
+    private static final long CLEAR_WINDOW = 2000;      // clear must hold this long...
     private static final float CLEAR_FRACTION = 0.85f;
-    private static final long MIN_GAP = 2500;           // between any two announcements
+    private static final long MIN_DWELL = 2500;         // an instruction is kept at least this long
+    private static final long MIN_GAP = 3000;           // between any two announcements
     private static final long MIN_GAP_URGENT = 1200;
-    private static final long REPEAT_HAZARD = 6000;     // re-announce a hazard that is still there
+    private static final long REPEAT_HAZARD = 8000;     // re-announce a hazard that is still there
 
     public static final class Advice {
         public final Action action;
@@ -71,6 +74,7 @@ class NavigationAdvisor {
     private String stableCause = "";
     private boolean stableUrgent = false;
     private Action preferredSide = null;
+    private long stableSince = -MIN_DWELL;
 
     private Action lastSpoken = Action.CLEAR;
     private long lastSpokenAt = -REPEAT_HAZARD;
@@ -159,13 +163,19 @@ class NavigationAdvisor {
 
         Sample latest = best == null ? null : latestOf(best);
         long hold = latest != null && latest.urgent ? HAZARD_HOLD_URGENT : HAZARD_HOLD;
+        // A steady instruction is not swapped for a different one too soon, unless the new one is
+        // more serious (urgent, or a stop/drop-off replacing a direction).
+        boolean dwellOver = now - stableSince >= MIN_DWELL;
+        boolean escalation = latest != null && (latest.urgent && !stableUrgent
+                || best == Action.STOP && stable != Action.STOP);
         if (best != null && total >= 3 && bestCount >= HAZARD_FRACTION * total
-                && now - firstSeen[best.ordinal()] >= hold) {
-            setStable(best, latest.cause, latest.urgent);
-        } else if (stable != Action.CLEAR && clearTotal >= 5
+                && now - firstSeen[best.ordinal()] >= hold
+                && (best == stable || stable == Action.CLEAR || dwellOver || escalation)) {
+            setStable(best, latest.cause, latest.urgent, now);
+        } else if (stable != Action.CLEAR && dwellOver && clearTotal >= 5
                 && clearCount >= CLEAR_FRACTION * clearTotal
                 && now - samples.peekFirst().t >= CLEAR_WINDOW - 200) {
-            setStable(Action.CLEAR, "", false);
+            setStable(Action.CLEAR, "", false, now);
         }
     }
 
@@ -177,7 +187,8 @@ class NavigationAdvisor {
         return samples.peekLast();
     }
 
-    private void setStable(Action a, String cause, boolean urgent) {
+    private void setStable(Action a, String cause, boolean urgent, long now) {
+        if (a != stable) stableSince = now;
         stable = a;
         stableCause = cause;
         stableUrgent = urgent;
@@ -190,13 +201,13 @@ class NavigationAdvisor {
                 : Character.toUpperCase(cause.charAt(0)) + cause.substring(1);
         switch (a) {
             case GO_LEFT:
-                return urgent ? "Stop. " + c + " very close. Go left." : c + " ahead. Go left.";
+                return urgent ? "Stop. Go left." : c + ". Go left.";
             case GO_RIGHT:
-                return urgent ? "Stop. " + c + " very close. Go right." : c + " ahead. Go right.";
+                return urgent ? "Stop. Go right." : c + ". Go right.";
             case STOP:
-                if (DROP.equals(cause)) return "Stop. Step down ahead.";
-                if (STEP.equals(cause)) return "Step up ahead.";
-                return "Stop. " + c + " ahead, no way around.";
+                if (DROP.equals(cause)) return "Stop. Steps down.";
+                if (STEP.equals(cause)) return "Step up.";
+                return "Stop. " + c + " ahead.";
             case CLEAR:
             default:
                 return "Path clear.";

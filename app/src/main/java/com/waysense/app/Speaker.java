@@ -1,23 +1,48 @@
 package com.waysense.app;
 
 import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
 import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 
+import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 
-/** Text-to-speech with simple rules so the user isn't talked over or flooded. */
+/**
+ * Text-to-speech that never talks over itself. One sentence is spoken at a time, followed by a
+ * short pause; whatever arrives meanwhile waits, and out-of-date guidance is dropped instead of
+ * piling up. Only danger (floor dropping away, something very close) may cut a sentence short.
+ *
+ * Order when the voice is free: danger > important notice > latest guidance > other notice.
+ * All methods must be called on the main thread.
+ */
 final class Speaker implements TextToSpeech.OnInitListener {
 
-    private static final long MIN_GAP_MS = 1500;      // between any two normal messages
-    private static final long REPEAT_GAP_MS = 6000;   // before the same message is said again
+    private static final long PAUSE_AFTER_MS = 600;     // silence after each sentence
+    private static final long GUIDANCE_STALE_MS = 1500; // guidance older than this is no longer true
+    private static final long REPEAT_GAP_MS = 6000;     // same notice not repeated within this
+    private static final int MAX_NOTICES = 3;
 
     private final TextToSpeech tts;
+    private final Handler main = new Handler(Looper.getMainLooper());
     private boolean ready;
     private boolean muted;
-    private long lastSpokeAt;
+
+    private boolean speaking;
+    private boolean speakingDanger;
+    private long freeAt;                                 // earliest time the next sentence may start
+    private int utteranceId;
+
+    private String danger;
+    private final ArrayDeque<String> important = new ArrayDeque<>();
+    private String guidance;
+    private long guidanceAt;
+    private final ArrayDeque<String> notices = new ArrayDeque<>();
     private final Map<String, Long> lastSaid = new HashMap<>();
+    private final Runnable nextRunnable = this::next;
 
     Speaker(Context context) {
         tts = new TextToSpeech(context.getApplicationContext(), this);
@@ -25,58 +50,137 @@ final class Speaker implements TextToSpeech.OnInitListener {
 
     @Override
     public void onInit(int status) {
-        if (status == TextToSpeech.SUCCESS) {
-            int r = tts.setLanguage(Locale.getDefault());
-            if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
-                tts.setLanguage(Locale.ENGLISH);
-            }
-            tts.setSpeechRate(1.1f);
-            ready = true;
+        if (status != TextToSpeech.SUCCESS) return;
+        int r = tts.setLanguage(Locale.getDefault());
+        if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
+            tts.setLanguage(Locale.ENGLISH);
         }
+        tts.setSpeechRate(1.0f);
+        tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+            @Override public void onStart(String id) { }
+            @Override public void onDone(String id) { main.post(() -> finished(id)); }
+            @Override @SuppressWarnings("deprecation") public void onError(String id) { main.post(() -> finished(id)); }
+            @Override public void onStop(String id, boolean interrupted) { main.post(() -> finished(id)); }
+        });
+        main.post(() -> {
+            ready = true;
+            next();
+        });
     }
 
     void setMuted(boolean m) {
         muted = m;
-        if (m && ready) tts.stop();
+        if (m) {
+            danger = null;
+            guidance = null;
+            important.clear();
+            notices.clear();
+            if (ready) tts.stop();
+            speaking = false;
+        }
     }
 
     boolean isMuted() { return muted; }
 
-    /** Normal message: skipped if something was said very recently or it was just said. */
-    void say(String text) {
-        long now = System.currentTimeMillis();
-        if (now - lastSpokeAt < MIN_GAP_MS) return;
-        Long prev = lastSaid.get(text);
-        if (prev != null && now - prev < REPEAT_GAP_MS) return;
-        speak(text, TextToSpeech.QUEUE_ADD, now);
+    // ---------------- what callers use ----------------
+
+    /** Walking guidance from NavigationAdvisor. Danger may interrupt; normal guidance waits its turn. */
+    void announce(String text, boolean isDanger) {
+        if (isDanger) danger(text);
+        else guide(text);
     }
 
-    /** Safety message: interrupts whatever is being said (still not repeated within 3 s). */
+    /** Only the latest guidance is kept; it is dropped if it can't be said while still fresh. */
+    void guide(String text) {
+        if (muted) return;
+        guidance = text;
+        guidanceAt = System.currentTimeMillis();
+        next();
+    }
+
+    /** Floor dropping away / something very close: cuts off anything that isn't itself danger. */
+    void danger(String text) {
+        if (muted) return;
+        danger = text;
+        guidance = null;                       // older guidance is overtaken by this
+        if (speaking && !speakingDanger && ready) {
+            tts.stop();                        // onStop -> finished() -> next() speaks it
+            speaking = false;
+            freeAt = 0;
+        }
+        next();
+    }
+
+    /** Important status (belt lost, battery low): before guidance, but never interrupts. */
     void urgent(String text) {
-        long now = System.currentTimeMillis();
-        Long prev = lastSaid.get(text);
-        if (prev != null && now - prev < 3000) return;
-        speak(text, TextToSpeech.QUEUE_FLUSH, now);
+        if (muted || recentlySaid(text, 3000)) return;
+        if (!important.contains(text)) important.add(text);
+        next();
     }
 
-    /** Guidance already rate-limited by NavigationAdvisor: urgent ones interrupt. */
-    void announce(String text, boolean urgent) {
-        speak(text, urgent ? TextToSpeech.QUEUE_FLUSH : TextToSpeech.QUEUE_ADD, System.currentTimeMillis());
+    /** Ordinary status, skipped if the same thing was said in the last few seconds. */
+    void say(String text) {
+        if (muted || recentlySaid(text, REPEAT_GAP_MS)) return;
+        inform(text);
     }
 
-    /** Always spoken (button feedback, status changes), queued after the current message. */
+    /** Button feedback and the like: queued after guidance. */
     void inform(String text) {
-        speak(text, TextToSpeech.QUEUE_ADD, System.currentTimeMillis());
+        if (muted) return;
+        if (notices.size() >= MAX_NOTICES) notices.pollFirst();
+        notices.add(text);
+        next();
     }
 
-    private void speak(String text, int mode, long now) {
-        if (!ready || muted) return;
-        lastSpokeAt = now;
+    // ---------------- engine ----------------
+
+    private boolean recentlySaid(String text, long within) {
+        Long prev = lastSaid.get(text);
+        return prev != null && System.currentTimeMillis() - prev < within;
+    }
+
+    private void finished(String id) {
+        if (!("ws" + utteranceId).equals(id)) return;   // an older, interrupted sentence
+        speaking = false;
+        speakingDanger = false;
+        freeAt = System.currentTimeMillis() + PAUSE_AFTER_MS;
+        main.removeCallbacks(nextRunnable);
+        main.postDelayed(nextRunnable, PAUSE_AFTER_MS);
+    }
+
+    private void next() {
+        if (!ready || muted || speaking) return;
+        long now = System.currentTimeMillis();
+        if (now < freeAt) {
+            main.removeCallbacks(nextRunnable);
+            main.postDelayed(nextRunnable, freeAt - now);
+            return;
+        }
+        String text;
+        boolean isDanger = false;
+        if (danger != null) {
+            text = danger;
+            danger = null;
+            isDanger = true;
+        } else if (!important.isEmpty()) {
+            text = important.pollFirst();
+        } else if (guidance != null && now - guidanceAt <= GUIDANCE_STALE_MS) {
+            text = guidance;
+            guidance = null;
+        } else {
+            guidance = null;
+            text = notices.pollFirst();
+        }
+        if (text == null) return;
+        speaking = true;
+        speakingDanger = isDanger;
         lastSaid.put(text, now);
-        tts.speak(text, mode, null, "ws" + now);
+        utteranceId++;
+        tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "ws" + utteranceId);
     }
 
     void shutdown() {
+        main.removeCallbacksAndMessages(null);
         tts.stop();
         tts.shutdown();
     }
