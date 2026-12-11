@@ -17,7 +17,8 @@ final class Protocol {
     static final int FLAG_DRIVER_MISSING = 4;
     static final int FLAG_SENSOR_FAULT = 8;
     static final int FLAG_STEP = 16;
-    static final int FLAG_FWD_BLOCKED = 32;   // forward sensor keeps seeing something < 20 cm (its mount, clothes, a hand)
+    static final int FLAG_FWD_BLOCKED = 32;
+    static final int FLAG_FLOOR_UNSEEN = 64;  // floor sensor mostly gets no echo (aimed too flat / shiny floor)   // forward sensor keeps seeing something < 20 cm (its mount, clothes, a hand)
 
     static final int NO_ECHO = -1;
     static final int FAULT = -2;

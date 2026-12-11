@@ -67,6 +67,7 @@
     <string name="step_spoken">Step or low obstacle ahead</string>
     <string name="sensor_fault_spoken">Belt sensor problem</string>
     <string name="motor_fault_spoken">Vibration motor problem</string>
+    <string name="floor_unseen_spoken">The belt\'s floor sensor cannot see the floor. Tilt it further down.</string>
     <string name="fwd_blocked_spoken">Forward sensor is blocked. Check nothing is in front of it.</string>
     <string name="calibrated_spoken">Floor calibrated, %1$d centimetres</string>
     <string name="calibration_failed_spoken">Floor calibration failed. Stand still, look ahead and try again.</string>

@@ -4,86 +4,96 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * Finds obstacles from the ARCore depth map, whatever they are.
+ * Checks the walking lane on the floor from the ARCore depth map, whatever is in it.
  *
- * Every depth pixel is turned into a 3D point in ARCore's gravity-aligned world (+Y up), then
- * expressed relative to the user: metres ahead, metres to the side, height above the floor.
- * Anything sticking up from the floor inside the walking lane and within range blocks the path,
- * whether or not the detector has a name for it. Floor that suddenly drops away is a drop-off.
+ * Every trusted depth pixel becomes a 3D point in ARCore's gravity-aligned world (+Y up), then
+ * metres ahead / metres sideways / height above the floor. Anything rising from the floor inside
+ * the lane blocks it; the floor ending (with floor seen before the edge) is a drop-off.
+ *
+ * Built for shiny tiled corridors (test videos, Dec 2026), where reflections confuse depth:
+ * <ul>
+ *   <li>Only raw depth pixels ARCore is confident about are used (reflections score low).</li>
+ *   <li>The floor height is measured from the depth points themselves (the height most points
+ *       share), not taken from ARCore's floor plane, which can lock onto the mirror image.</li>
+ *   <li>A drop-off needs a real edge: floor near the user, then several distance bands in a row
+ *       where the floor has gone. Scattered "holes" from reflections don't qualify.</li>
+ *   <li>A blocked lane needs a real share of the lane's points to stick up, not a few strays.</li>
+ * </ul>
  */
-class DepthObstacleFinder {
+final class DepthObstacleFinder {
 
-    /** Assumed camera height when ARCore hasn't found the floor plane yet. */
-    public static final float DEFAULT_CAMERA_HEIGHT_M = 1.3f;   // phone on a chest mount
+    /** Assumed camera height when nothing better is known. */
+    static final float DEFAULT_CAMERA_HEIGHT_M = 1.3f;
 
-    private static final float MIN_FORWARD_M = 0.15f;
+    private static final int MIN_CONFIDENCE = 110;            // 0..255, raw depth confidence
+    private static final float MIN_FORWARD_M = 0.25f;
     private static final float MAX_FORWARD_M = 3.0f;
-    private static final float OBSTACLE_MIN_HEIGHT_M = 0.12f; // ignore floor texture / noise
+    private static final float OBSTACLE_MIN_HEIGHT_M = 0.15f; // below this = floor texture / noise
     private static final float OBSTACLE_MAX_HEIGHT_M = 2.0f;  // above head height doesn't matter
-    private static final float DROP_DEPTH_M = 0.25f;          // floor this far below = drop-off
-    private static final float DROP_RANGE_M = 1.5f;
-    private static final float FLOOR_BAND_M = 0.10f;
+    private static final float FLOOR_BAND_M = 0.08f;
+    private static final float BELOW_M = 0.20f;               // this far under the floor = floor gone
+    private static final float STEP_MAX_HEIGHT_M = 0.35f;
 
-    private static final int MIN_BLOCK_POINTS = 30;  // depth pixels needed to call a lane blocked
-    private static final int MIN_DROP_POINTS = 60;
+    private static final int MIN_BLOCK_POINTS = 25;
+    private static final float MIN_BLOCK_SHARE = 0.06f;       // of the lane's points within range
+
+    // Drop-off: distance bands of 10 cm from 0.3 m to the end of the lane
+    private static final float BAND_START_M = 0.3f;
+    private static final float BAND_M = 0.1f;
+    private static final int BANDS = 12;                      // 0.3 .. 1.5 m
+    private static final int MIN_BAND_POINTS = 6;
+    private static final int DROP_BANDS_IN_ROW = 3;
+
+    // Floor height histogram (height relative to the camera), 2 cm bins from -2.0 to -0.5 m
+    private static final float HIST_LO = -2.0f, HIST_BIN = 0.02f;
+    private static final int HIST_N = 75;
+    private final int[] hist = new int[HIST_N];
+    private float floorRelSmoothed = Float.NaN;               // floor height relative to camera
 
     // Per-pixel results of the last frame (reused)
-    private float[] ptX = new float[0], ptY = new float[0], ptFwd = new float[0];
+    private float[] ptU = new float[0], ptV = new float[0], ptFwd = new float[0], ptLat = new float[0], ptRel = new float[0];
+    private float[] ptX = new float[0], ptY = new float[0];
     private byte[] ptKind = new byte[0];
     private int ptCount;
-    private float[] centreFwd = new float[0];
-    private float[] centreH = new float[0];
-    private static final float STEP_MAX_HEIGHT_M = 0.35f; // lane blocked only this high = a step
+    private float[] centreFwd = new float[0], centreH = new float[0];
 
     private static final byte KIND_OBSTACLE = 1;
-    private static final byte KIND_CENTRE = 2;   // obstacle inside the walking lane, within range
+    private static final byte KIND_CENTRE = 2;
     private static final byte KIND_DROP = 3;
 
-    public Scene process(FrameData d) {
+    Scene process(FrameData d) {
         Scene s = new Scene();
         s.fromDepth = true;
         int dw = d.depthWidth, dh = d.depthHeight;
         int n = dw * dh;
-        if (ptX.length < n) {
-            ptX = new float[n];
-            ptY = new float[n];
-            ptFwd = new float[n];
-            ptKind = new byte[n];
-            centreFwd = new float[n];
-            centreH = new float[n];
+        if (ptU.length < n) {
+            ptU = new float[n]; ptV = new float[n]; ptFwd = new float[n]; ptLat = new float[n]; ptRel = new float[n];
+            ptX = new float[n]; ptY = new float[n]; ptKind = new byte[n];
+            centreFwd = new float[n]; centreH = new float[n];
         }
         ptCount = 0;
 
         float[] m = d.pose;
         float camX = m[12], camY = m[13], camZ = m[14];
-        // Camera looks along its -Z axis; keep only the horizontal part as "ahead"
         float fx3 = -m[8], fz3 = -m[10];
         float hn = (float) Math.sqrt(fx3 * fx3 + fz3 * fz3);
-        if (hn < 0.2f) return s; // pointing straight at the floor or ceiling: no sense of "ahead"
+        if (hn < 0.2f) return s;                       // pointing straight down/up: no "ahead"
         float fwdX = fx3 / hn, fwdZ = fz3 / hn;
-        float rightX = -fwdZ, rightZ = fwdX;   // forward x up
-        float floorY = Float.isNaN(d.floorY) ? camY - DEFAULT_CAMERA_HEIGHT_M : d.floorY;
+        float rightX = -fwdZ, rightZ = fwdX;
 
-        float half = NavigationAdvisor.HALF_LANE_M;
-        float side = NavigationAdvisor.SIDE_LANE_M;
-        float range = NavigationAdvisor.RANGE_M;
-        float[] t2i = d.texToImage;
-        float ox = t2i[0], oy = t2i[1];
-        float axX = t2i[2] - ox, axY = t2i[3] - oy, ayX = t2i[4] - ox, ayY = t2i[5] - oy;
-
-        int centre = 0, left = 0, right = 0, drop = 0, laneFloor = 0;
-        float latSum = 0f, latMin = Float.POSITIVE_INFINITY, latMax = Float.NEGATIVE_INFINITY;
-        float dropNearest = Float.POSITIVE_INFINITY;
-
+        // ---- pass 1: trusted depth pixels -> points; floor histogram ----
+        Arrays.fill(hist, 0);
+        int histTotal = 0;
         for (int v = 0; v < dh; v++) {
-            float tv = (v + 0.5f) / dh;                       // texture-normalised
+            float tv = (v + 0.5f) / dh;
             float ny = (tv * d.texH - d.texCy) / d.texFy;
             for (int u = 0; u < dw; u++) {
-                int mm = d.depth[v * dw + u] & 0xFFFF;
+                int idx = v * dw + u;
+                int mm = d.depth[idx] & 0xFFFF;
                 if (mm == 0) continue;
+                if (d.hasConfidence && (d.confidence[idx] & 0xFF) < MIN_CONFIDENCE) continue;
                 float z = mm / 1000f;
                 float tu = (u + 0.5f) / dw;
-                // Camera coordinates (OpenGL style: +X right, +Y up, -Z forward)
                 float xc = (tu * d.texW - d.texCx) / d.texFx * z;
                 float yc = -ny * z;
                 float zc = -z;
@@ -94,83 +104,130 @@ class DepthObstacleFinder {
                 float fwd = rx * fwdX + rz * fwdZ;
                 if (fwd < MIN_FORWARD_M || fwd > MAX_FORWARD_M) continue;
                 float lat = rx * rightX + rz * rightZ;
-                float h = wy - floorY;
-
-                byte kind = 0;
-                if (h > OBSTACLE_MIN_HEIGHT_M && h < OBSTACLE_MAX_HEIGHT_M) {
-                    kind = KIND_OBSTACLE;
-                    if (fwd <= range) {
-                        if (lat >= -half && lat <= half) {
-                            kind = KIND_CENTRE;
-                            centreH[centre] = h;
-                            centreFwd[centre++] = fwd;
-                            latSum += lat;
-                            if (lat < latMin) latMin = lat;
-                            if (lat > latMax) latMax = lat;
-                        } else if (lat < -half && lat >= -half - side) {
-                            left++;
-                        } else if (lat > half && lat <= half + side) {
-                            right++;
-                        }
-                    }
-                } else if (h < -DROP_DEPTH_M && Math.abs(lat) <= half && fwd <= DROP_RANGE_M) {
-                    kind = KIND_DROP;
-                    drop++;
-                    if (fwd < dropNearest) dropNearest = fwd;
-                } else if (Math.abs(h) <= FLOOR_BAND_M && Math.abs(lat) <= half && fwd <= DROP_RANGE_M) {
-                    laneFloor++;
-                }
-
-                if (kind != 0) {
-                    float xs = ox + tu * axX + tv * ayX;      // image-normalised
-                    float ys = oy + tu * axY + tv * ayY;
-                    float xu, yu;
-                    switch (d.rotation) {
-                        case 90: xu = 1f - ys; yu = xs; break;
-                        case 180: xu = 1f - xs; yu = 1f - ys; break;
-                        case 270: xu = ys; yu = 1f - xs; break;
-                        default: xu = xs; yu = ys; break;
-                    }
-                    ptX[ptCount] = xu;
-                    ptY[ptCount] = yu;
-                    ptFwd[ptCount] = fwd;
-                    ptKind[ptCount] = kind;
-                    ptCount++;
+                float rel = wy - camY;
+                int k = ptCount++;
+                ptU[k] = tu; ptV[k] = tv; ptFwd[k] = fwd; ptLat[k] = lat; ptRel[k] = rel;
+                if (fwd <= 2.5f && Math.abs(lat) <= 1.0f && rel >= HIST_LO && rel < HIST_LO + HIST_N * HIST_BIN) {
+                    hist[(int) ((rel - HIST_LO) / HIST_BIN)]++;
+                    histTotal++;
                 }
             }
         }
 
-        if (centre >= MIN_BLOCK_POINTS) {
+        float floorRel = estimateFloor(histTotal, Float.isNaN(d.floorY) ? Float.NaN : d.floorY - camY);
+        s.floorMeasured = !Float.isNaN(floorRel);
+        if (Float.isNaN(floorRel)) floorRel = -DEFAULT_CAMERA_HEIGHT_M;
+
+        // ---- pass 2: classify ----
+        float half = NavigationAdvisor.HALF_LANE_M;
+        float side = NavigationAdvisor.SIDE_LANE_M;
+        float range = NavigationAdvisor.RANGE_M;
+        int centre = 0, left = 0, right = 0, laneTotal = 0, leftTotal = 0, rightTotal = 0;
+        float latSum = 0f, latMin = Float.POSITIVE_INFINITY, latMax = Float.NEGATIVE_INFINITY;
+        int[] bandFloor = new int[BANDS], bandBelow = new int[BANDS], bandAll = new int[BANDS];
+
+        for (int k = 0; k < ptCount; k++) {
+            float fwd = ptFwd[k], lat = ptLat[k];
+            float h = ptRel[k] - floorRel;
+            boolean inLane = lat >= -half && lat <= half;
+            boolean inLeft = lat < -half && lat >= -half - side;
+            boolean inRight = lat > half && lat <= half + side;
+            byte kind = 0;
+            if (fwd <= range) {
+                if (inLane) laneTotal++;
+                else if (inLeft) leftTotal++;
+                else if (inRight) rightTotal++;
+            }
+            if (h > OBSTACLE_MIN_HEIGHT_M && h < OBSTACLE_MAX_HEIGHT_M) {
+                kind = KIND_OBSTACLE;
+                if (fwd <= range) {
+                    if (inLane) {
+                        kind = KIND_CENTRE;
+                        centreH[centre] = h;
+                        centreFwd[centre++] = fwd;
+                        latSum += lat;
+                        if (lat < latMin) latMin = lat;
+                        if (lat > latMax) latMax = lat;
+                    } else if (inLeft) {
+                        left++;
+                    } else if (inRight) {
+                        right++;
+                    }
+                }
+            }
+            if (inLane && fwd >= BAND_START_M && fwd < BAND_START_M + BANDS * BAND_M) {
+                int b = (int) ((fwd - BAND_START_M) / BAND_M);
+                bandAll[b]++;
+                if (Math.abs(h) <= FLOOR_BAND_M) bandFloor[b]++;
+                else if (h < -BELOW_M) bandBelow[b]++;
+            }
+            ptKind[k] = kind;
+        }
+
+        // ---- blocked lane ----
+        if (centre >= MIN_BLOCK_POINTS && centre >= MIN_BLOCK_SHARE * laneTotal) {
             s.centreBlocked = true;
-            // 10th percentile = nearest part of the obstacle, robust to a few noisy pixels
             Arrays.sort(centreFwd, 0, centre);
-            s.nearestM = centreFwd[centre / 10];
+            s.nearestM = centreFwd[centre / 10];            // near part of the obstacle, robust to strays
             s.nearestLateralM = latSum / centre;
             boolean spansLane = latMax - latMin > 1.6f * half;
             Arrays.sort(centreH, 0, centre);
             float tallest = centreH[Math.min(centre - 1, (int) (centre * 0.9f))];
             s.stepUp = spansLane && tallest < STEP_MAX_HEIGHT_M;
-            s.wallLike = !s.stepUp && spansLane && left >= MIN_BLOCK_POINTS && right >= MIN_BLOCK_POINTS;
+            boolean leftBlocked = left >= MIN_BLOCK_POINTS && left >= MIN_BLOCK_SHARE * leftTotal;
+            boolean rightBlocked = right >= MIN_BLOCK_POINTS && right >= MIN_BLOCK_SHARE * rightTotal;
+            s.wallLike = !s.stepUp && spansLane && leftBlocked && rightBlocked;
         }
-        s.leftFree = left < MIN_BLOCK_POINTS;
-        s.rightFree = right < MIN_BLOCK_POINTS;
-        // Glossy floors reflect and look like holes; demand that a real share of the lane drops away.
-        if (drop >= MIN_DROP_POINTS && drop >= 0.4f * (drop + laneFloor)) {
+        s.leftFree = !(left >= MIN_BLOCK_POINTS && left >= MIN_BLOCK_SHARE * leftTotal);
+        s.rightFree = !(right >= MIN_BLOCK_POINTS && right >= MIN_BLOCK_SHARE * rightTotal);
+
+        // ---- floor continuity / drop-off: floor first, then the floor gone for 3+ bands ----
+        int floorBands = 0, lastFloorBand = -1, run = 0, dropBand = -1;
+        for (int b = 0; b < BANDS; b++) {
+            if (bandAll[b] < MIN_BAND_POINTS) { run = 0; continue; }
+            boolean isFloor = bandFloor[b] >= 0.5f * bandAll[b];
+            boolean isBelow = bandBelow[b] >= 0.6f * bandAll[b];
+            if (isFloor) { floorBands++; lastFloorBand = b; run = 0; }
+            else if (isBelow && lastFloorBand >= 0) {
+                if (++run >= DROP_BANDS_IN_ROW && dropBand < 0) dropBand = b - DROP_BANDS_IN_ROW + 1;
+            } else run = 0;
+        }
+        s.floorBandsSeen = floorBands;
+        if (dropBand >= 0) {
             s.dropOff = true;
-            s.dropM = dropNearest;
+            s.dropM = BAND_START_M + dropBand * BAND_M;
         }
 
-        // Points for the overlay
+        // ---- points for the overlay ----
+        float[] t2i = d.texToImage;
+        float ox = t2i[0], oy = t2i[1];
+        float axX = t2i[2] - ox, axY = t2i[3] - oy, ayX = t2i[4] - ox, ayY = t2i[5] - oy;
+        int dropPts = 0;
+        if (s.dropOff) {
+            for (int k = 0; k < ptCount; k++) {
+                if (ptLat[k] >= -half && ptLat[k] <= half && ptFwd[k] >= s.dropM && ptFwd[k] <= range
+                        && ptRel[k] - floorRel < -BELOW_M) {
+                    ptKind[k] = KIND_DROP;
+                    dropPts++;
+                }
+            }
+        }
         s.obstaclePts = new float[2 * centre];
-        s.dropPts = new float[2 * drop];
-        for (int i = 0; i < ptCount; i++) {
-            if (ptKind[i] == KIND_CENTRE && s.obstacleCount < centre) {
-                s.obstaclePts[2 * s.obstacleCount] = ptX[i];
-                s.obstaclePts[2 * s.obstacleCount + 1] = ptY[i];
+        s.dropPts = new float[2 * dropPts];
+        for (int k = 0; k < ptCount; k++) {
+            float tu = ptU[k], tv = ptV[k];
+            float xs = ox + tu * axX + tv * ayX;
+            float ys = oy + tu * axY + tv * ayY;
+            float[] up = toUpright(xs, ys, d.rotation);
+            ptX[k] = up[0];
+            ptY[k] = up[1];
+            if (ptKind[k] == KIND_CENTRE && s.obstacleCount < centre) {
+                s.obstaclePts[2 * s.obstacleCount] = up[0];
+                s.obstaclePts[2 * s.obstacleCount + 1] = up[1];
                 s.obstacleCount++;
-            } else if (ptKind[i] == KIND_DROP && s.dropCount < drop) {
-                s.dropPts[2 * s.dropCount] = ptX[i];
-                s.dropPts[2 * s.dropCount + 1] = ptY[i];
+            } else if (ptKind[k] == KIND_DROP && s.dropCount < dropPts) {
+                s.dropPts[2 * s.dropCount] = up[0];
+                s.dropPts[2 * s.dropCount + 1] = up[1];
                 s.dropCount++;
             }
         }
@@ -178,10 +235,41 @@ class DepthObstacleFinder {
     }
 
     /**
-     * Gives each detection a distance (median of the obstacle depth points inside its box) and
-     * names the thing blocking the lane after the detection that covers most of it.
+     * Floor height relative to the camera: the 6 cm slice that the most depth points share
+     * (the phone looks down, so most of what it sees is floor), smoothed over frames.
+     * ARCore's plane is used only if it agrees, or if depth can't tell.
      */
-    public void label(Scene s, List<Detection> detections) {
+    private float estimateFloor(int histTotal, float planeRel) {
+        int bestStart = -1, best = 0;
+        for (int i = 0; i + 2 < HIST_N; i++) {
+            int c = hist[i] + hist[i + 1] + hist[i + 2];
+            if (c > best) { best = c; bestStart = i; }
+        }
+        float measured = Float.NaN;
+        if (best >= 40 && best >= 0.15f * histTotal) {
+            float sum = 0f;
+            for (int i = bestStart; i < bestStart + 3; i++) sum += hist[i] * (HIST_LO + (i + 0.5f) * HIST_BIN);
+            measured = sum / best;
+        }
+        float f;
+        if (!Float.isNaN(measured)) {
+            f = !Float.isNaN(planeRel) && Math.abs(planeRel - measured) < 0.06f ? (measured + planeRel) / 2f : measured;
+        } else if (!Float.isNaN(floorRelSmoothed)) {
+            f = floorRelSmoothed;                          // keep the last good value
+        } else {
+            f = planeRel;                                  // may be NaN
+        }
+        if (!Float.isNaN(f)) {
+            floorRelSmoothed = Float.isNaN(floorRelSmoothed) ? f : 0.7f * floorRelSmoothed + 0.3f * f;
+        }
+        return floorRelSmoothed;
+    }
+
+    /**
+     * Gives each detection a distance (median of the depth points inside its box) and names the
+     * thing blocking the lane after the detection that covers most of it.
+     */
+    void label(Scene s, List<Detection> detections) {
         float[] tmp = new float[Math.max(1, ptCount)];
         Detection best = null;
         int bestCentre = 0;
@@ -212,28 +300,20 @@ class DepthObstacleFinder {
     /** Sensor-normalised image point -> upright-normalised point for a clockwise rotation. */
     static float[] toUpright(float xs, float ys, int rotation) {
         switch (rotation) {
-            case 90:
-                return new float[]{1f - ys, xs};
-            case 180:
-                return new float[]{1f - xs, 1f - ys};
-            case 270:
-                return new float[]{ys, 1f - xs};
-            default:
-                return new float[]{xs, ys};
+            case 90: return new float[]{1f - ys, xs};
+            case 180: return new float[]{1f - xs, 1f - ys};
+            case 270: return new float[]{ys, 1f - xs};
+            default: return new float[]{xs, ys};
         }
     }
 
     /** Inverse of {@link #toUpright}. */
     static float[] toSensor(float xu, float yu, int rotation) {
         switch (rotation) {
-            case 90:
-                return new float[]{yu, 1f - xu};
-            case 180:
-                return new float[]{1f - xu, 1f - yu};
-            case 270:
-                return new float[]{1f - yu, xu};
-            default:
-                return new float[]{xu, yu};
+            case 90: return new float[]{yu, 1f - xu};
+            case 180: return new float[]{1f - xu, 1f - yu};
+            case 270: return new float[]{1f - yu, xu};
+            default: return new float[]{xu, yu};
         }
     }
 }

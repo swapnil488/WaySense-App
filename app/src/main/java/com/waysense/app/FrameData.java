@@ -19,6 +19,9 @@ final class FrameData {
     public boolean hasDepth;
     public int depthWidth, depthHeight;
     public short[] depth = new short[0];
+    /** Per-pixel confidence 0..255 for raw depth (reflections score low). */
+    public boolean hasConfidence;
+    public byte[] confidence = new byte[0];
     // GPU texture intrinsics (pixels of a texW x texH texture), for back-projecting depth
     public float texFx, texFy, texCx, texCy;
     public int texW, texH;

@@ -104,6 +104,7 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
     private boolean staleWarned;
     private int lastBatteryWarning = 101;
     private long lastPulseAt;
+    private long lastFloorUnseenWarning;
 
     private ActivityResultLauncher<String[]> permissionLauncher;
     private ActivityResultLauncher<Intent> enableBtLauncher;
@@ -392,7 +393,10 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
     private void fuseBelt(Scene scene, long now) {
         Protocol.Status st = beltStatus;
         if (st == null || now - st.receivedAt > BELT_FRESH_MS) return;
-        if (st.has(Protocol.FLAG_DROP)) {
+        // The belt's drop-off is a second opinion: overruled when depth clearly sees the floor
+        // carrying on along the lane (shiny floors fool the ultrasonic too).
+        boolean depthSeesFloor = scene.fromDepth && scene.floorMeasured && scene.floorBandsSeen >= 8;
+        if (st.has(Protocol.FLAG_DROP) && !depthSeesFloor) {
             scene.dropOff = true;
             scene.dropM = Math.min(scene.dropM, 1.2f);
         }
@@ -526,6 +530,11 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         if ((rising & Protocol.FLAG_SENSOR_FAULT) != 0) speaker.say(getString(R.string.sensor_fault_spoken));
         if ((rising & Protocol.FLAG_DRIVER_MISSING) != 0) speaker.say(getString(R.string.motor_fault_spoken));
         if ((rising & Protocol.FLAG_FWD_BLOCKED) != 0) speaker.say(getString(R.string.fwd_blocked_spoken));
+        long now = System.currentTimeMillis();
+        if (s.has(Protocol.FLAG_FLOOR_UNSEEN) && now - lastFloorUnseenWarning > 60_000) {
+            lastFloorUnseenWarning = now;
+            speaker.say(getString(R.string.floor_unseen_spoken));
+        }
     }
 
     private String formatCm(int cm) {

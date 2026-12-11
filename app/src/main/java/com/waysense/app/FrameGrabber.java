@@ -87,7 +87,35 @@ class FrameGrabber {
 
         // --- depth ---
         d.hasDepth = false;
+        d.hasConfidence = false;
         if (depthEnabled && d.tracking) {
+            // Raw depth + confidence first: lets the finder drop unreliable pixels (reflections on
+            // shiny floors). Falls back to ARCore's smoothed depth if raw isn't available yet.
+            Image raw = null, conf = null;
+            try {
+                raw = frame.acquireRawDepthImage16Bits();
+                conf = frame.acquireRawDepthConfidenceImage();
+                copyDepth(raw, d);
+                Image.Plane cp = conf.getPlanes()[0];
+                ByteBuffer cb = cp.getBuffer();
+                int cRow = cp.getRowStride(), cPix = cp.getPixelStride();
+                int cw = conf.getWidth(), ch = conf.getHeight();
+                if (cw == d.depthWidth && ch == d.depthHeight) {
+                    if (d.confidence.length != cw * ch) d.confidence = new byte[cw * ch];
+                    for (int yy = 0; yy < ch; yy++) {
+                        for (int xx = 0; xx < cw; xx++) d.confidence[yy * cw + xx] = cb.get(yy * cRow + xx * cPix);
+                    }
+                    d.hasConfidence = true;
+                }
+                d.hasDepth = true;
+            } catch (NotYetAvailableException | UnsupportedOperationException ignored) {
+                // try the smoothed depth below
+            } finally {
+                if (raw != null) raw.close();
+                if (conf != null) conf.close();
+            }
+        }
+        if (depthEnabled && d.tracking && !d.hasDepth) {
             Image depth = null;
             try {
                 depth = frame.acquireDepthImage16Bits();
@@ -118,6 +146,20 @@ class FrameGrabber {
         d.viewWidth = viewWidth;
         d.viewHeight = viewHeight;
         return d;
+    }
+
+    private static void copyDepth(Image depth, FrameData d) {
+        Image.Plane p = depth.getPlanes()[0];
+        ByteBuffer buf = p.getBuffer().order(ByteOrder.LITTLE_ENDIAN);
+        int rowStride = p.getRowStride();
+        int dw = depth.getWidth(), dh = depth.getHeight();
+        if (d.depth.length != dw * dh) d.depth = new short[dw * dh];
+        for (int yy = 0; yy < dh; yy++) {
+            int row = yy * rowStride;
+            for (int xx = 0; xx < dw; xx++) d.depth[yy * dw + xx] = buf.getShort(row + xx * 2);
+        }
+        d.depthWidth = dw;
+        d.depthHeight = dh;
     }
 
     /** Lowest tracked upward-facing plane at least 0.5 m below the camera = the floor. */

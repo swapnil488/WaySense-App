@@ -18,6 +18,11 @@ final class Scene {
     /** Lane blocked edge to edge, but only low down: a step or kerb. */
     public boolean stepUp;
 
+    /** Floor height came from the depth points this frame (not assumed). */
+    public boolean floorMeasured;
+    /** 10 cm bands of the lane in which ordinary floor was seen (0..12). */
+    public int floorBandsSeen;
+
     public boolean dropOff;
     public float dropM = Float.POSITIVE_INFINITY;
 

@@ -20,7 +20,7 @@ The ESP32 advertises as **`WaySense`**. All messages are short ASCII lines endin
 
 * `<fwd>` / `<floor>`: distance in cm. `-1` = no echo or no trustworthy reading (readings under 20 cm are ignored), `-2` = sensor fault (ECHO stuck high).
 * `<base>`: calibrated normal floor distance in cm (0 = not calibrated yet).
-* `<flags>` bits: `1` drop-off ahead · `2` forward obstacle near · `4` motor driver missing · `8` sensor fault · `16` step / low obstacle on the floor path · `32` forward sensor blocked (keeps reading under 20 cm).
+* `<flags>` bits: `1` drop-off ahead · `2` forward obstacle near · `4` motor driver missing · `8` sensor fault · `16` step / low obstacle on the floor path · `32` forward sensor blocked (keeps reading under 20 cm) · `64` floor sensor can't see the floor (most pings unanswered: aimed too flat or very shiny floor); drop-off/step are not judged then.
 
 ## Phone → ESP32
 
@@ -34,6 +34,8 @@ The ESP32 advertises as **`WaySense`**. All messages are short ASCII lines endin
 
 ## Who decides what
 
-* **ESP32 alone (always on, works without the phone):** drop-off ahead (4 of the last 6 floor readings > normal + 30 cm; "no echo" never counts, shiny floors cause it) → all three motors pulse hard; this overrides everything. Step / low obstacle → two short centre pulses.
+* **ESP32 alone (always on, works without the phone):** drop-off ahead (4 of the last 6 floor readings > normal + 30 cm, and only while at least 6 of the last 8 pings were answered; "no echo" never counts, shiny floors cause it) → all three motors pulse hard; this overrides everything. Step / low obstacle → two short centre pulses.
 * **ESP32 alone when no phone heartbeat:** forward obstacle closer than `<near>` → centre motor pulses, faster as it gets closer.
 * **Phone (when connected):** camera + YOLOv8n + forward distance decide the direction: **left motor = move left, right motor = move right, long centre buzz = stop**. Silence = path clear.
+
+The phone treats the belt's drop-off as a second opinion: when depth clearly sees the floor carrying on along the lane, the belt's drop-off is ignored.

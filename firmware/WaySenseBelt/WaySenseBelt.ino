@@ -19,7 +19,7 @@
 #include <Preferences.h>
 #include <BLE.h>          // ESP32 Arduino core 4.x BLE library
 
-#define FW_VERSION "2"
+#define FW_VERSION "3"
 
 // ---------------- pins & addresses ----------------
 const int TRIG_FWD = 25, ECHO_FWD = 34;
@@ -31,7 +31,8 @@ enum { M_LEFT = 0, M_CENTRE = 1, M_RIGHT = 2 };
 // BLEStream = Nordic UART Service: 6e400001 service, 6e400002 phone writes, 6e400003 we notify
 const int NO_ECHO = -1, FAULT = -2;
 const int FLAG_DROP = 1, FLAG_NEAR = 2, FLAG_DRIVER_MISSING = 4, FLAG_SENSOR_FAULT = 8, FLAG_STEP = 16,
-          FLAG_FWD_BLOCKED = 32;   // forward sensor keeps reading < MIN_VALID_CM (something on it)
+          FLAG_FWD_BLOCKED = 32,   // forward sensor keeps reading < MIN_VALID_CM (something on it)
+          FLAG_FLOOR_UNSEEN = 64;  // floor sensor mostly gets no echo: it can't judge drop-offs
 const int MIN_VALID_CM = 20;       // closer readings are the sensor seeing its own mount, clothes or hand
 const int MAX_VALID_CM = 400;
 
@@ -160,10 +161,12 @@ void updateForward(int raw) {
 
 // ---------- floor sensor ----------
 // Shiny tiles often bounce the pulse away (no echo) when the sensor looks at the floor at a shallow
-// angle; that is NOT a drop-off (in the test video it caused most of the false alarms). A drop needs
-// at least 4 of the last 6 real readings to be much deeper than the normal floor.
-int floorRaw[6]; int floorPos = 0; bool floorFull = false;
-int floorValidCount = 0;
+// angle. Then the only echoes left come from far walls, which look "deeper than the floor" - in the
+// Dec 2026 test videos that alone produced most false drop-offs. So the belt judges drop-offs and
+// steps only while it really sees the floor (at least 6 of the last 8 pings answered); otherwise it
+// reports FLAG_FLOOR_UNSEEN and stays quiet.
+int floorWin[8]; int floorWinPos = 0; bool floorWinFull = false;     // every ping, incl. no echo
+int floorRaw[6]; int floorPos = 0; bool floorFull = false;           // valid readings only
 
 void startCalibration(bool fromPhone) {
   calibrating = true; calFromPhone = fromPhone; calibrateStarted = millis(); calN = 0;
@@ -192,11 +195,22 @@ void updateFloor(int raw) {
     if (millis() - calibrateStarted > 8000) finishCalibration(false, 0);
   }
 
+  floorWin[floorWinPos] = valid ? raw : NO_ECHO;
+  floorWinPos = (floorWinPos + 1) % 8; if (floorWinPos == 0) floorWinFull = true;
+  int answered = 0, wn = floorWinFull ? 8 : floorWinPos;
+  for (int i = 0; i < wn; i++) if (floorWin[i] > 0) answered++;
+  if (floorWinFull && answered <= 3) {
+    flags |= FLAG_FLOOR_UNSEEN;
+    flags &= ~(FLAG_DROP | FLAG_STEP);                 // can't judge: say nothing rather than guess
+  } else if (answered >= 6) {
+    flags &= ~FLAG_FLOOR_UNSEEN;
+  }
+
   if (!valid) { floorCm = raw > 0 && raw < MIN_VALID_CM ? floorCm : NO_ECHO; return; }
   floorRaw[floorPos] = raw; floorPos = (floorPos + 1) % 6; if (floorPos == 0) floorFull = true;
   int n = floorFull ? 6 : floorPos;
   floorCm = sortedMedian(floorRaw, n);
-  if (baseCm == 0 || n < 6) { flags &= ~(FLAG_DROP | FLAG_STEP); return; }
+  if (baseCm == 0 || n < 6 || !floorWinFull || answered < 6) { flags &= ~(FLAG_DROP | FLAG_STEP); return; }
 
   int deeper = 0, shallower = 0, normal = 0;
   for (int i = 0; i < 6; i++) {
