@@ -12,7 +12,7 @@ import android.view.View;
 /** Big, glanceable symbol for the current instruction: arrow ahead / left / right, stop, steps down. */
 public final class DirectionView extends View {
 
-    enum Kind { AHEAD, LEFT, RIGHT, BEAR_LEFT, BEAR_RIGHT, STOP, DROP, PAUSED }
+    enum Kind { AHEAD, LEFT, RIGHT, BEAR_LEFT, BEAR_RIGHT, CAUTION, STOP, DROP, PAUSED }
 
     private static final int GREEN = Color.rgb(48, 209, 88);
     private static final int AMBER = Color.rgb(255, 179, 64);
@@ -66,6 +66,12 @@ public final class DirectionView extends View {
             case BEAR_RIGHT:
                 arrow(cx, cy, u, 40f);
                 break;
+            case CAUTION: {
+                // "!" : something ahead, not close yet
+                c.drawRoundRect(cx - 1.1f * u, cy - 5.5f * u, cx + 1.1f * u, cy + 1.5f * u, u, u, glyph);
+                c.drawCircle(cx, cy + 4.2f * u, 1.3f * u, glyph);
+                return;
+            }
             case STOP: {
                 // octagon outline + bar
                 for (int i = 0; i < 8; i++) {
@@ -123,7 +129,7 @@ public final class DirectionView extends View {
     private static int colorFor(Kind k) {
         switch (k) {
             case AHEAD: return GREEN;
-            case LEFT: case RIGHT: case BEAR_LEFT: case BEAR_RIGHT: return AMBER;
+            case LEFT: case RIGHT: case BEAR_LEFT: case BEAR_RIGHT: case CAUTION: return AMBER;
             case STOP: return RED;
             case DROP: return PURPLE;
             default: return GREY;

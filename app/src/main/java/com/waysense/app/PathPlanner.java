@@ -20,12 +20,21 @@ final class PathPlanner {
     private static final int MAX_DEG = 70, STEP_DEG = 10;
     private static final float STRAIGHT_BONUS_PER_DEG = 0.008f;  // 0.8 m of clear way per 100°
     private static final float KEEP_ROUTE_M = 0.6f;              // switch route only if this much better
+    // Virtual-room tests N01/N07: the planner chose floor it had already walked over (back the way
+    // the user came) because it was "most open". More than ~2.5 m of clear way doesn't matter for
+    // the next steps, and ways turning away from where the user has been heading cost extra.
+    private static final float CLEAR_CAP_M = 2.5f;
+    private static final float OFF_TRAVEL_PER_DEG = 0.03f;     // only beyond FREE_TURN_DEG off the walking direction
+    private static final float FREE_TURN_DEG = 75f;            // corners (up to ~90 deg incl. the 70 deg max look) stay cheap
+    private float travelX = Float.NaN, travelZ;                  // smoothed walking direction (world)
 
     static final class Plan {
         final float deg;              // chosen heading, + = right of where the user faces
         final float clearM;           // clear walkway along it
         final float straightClearM;   // clear walkway straight ahead
         final float[] clearByDeg;     // for the mini-map, index = (deg + MAX_DEG) / STEP_DEG
+        /** The first stretch of the chosen way is floor actually seen, not just unknown space. */
+        boolean seenFree;
 
         Plan(float deg, float clearM, float straightClearM, float[] clearByDeg) {
             this.deg = deg;
@@ -62,11 +71,20 @@ final class PathPlanner {
             keepDeg = (float) Math.toDegrees(Math.atan2(b, a));
         }
 
+        if (Float.isNaN(travelX)) { travelX = fwdX; travelZ = fwdZ; }
+        else {
+            travelX = 0.97f * travelX + 0.03f * fwdX; travelZ = 0.97f * travelZ + 0.03f * fwdZ;
+            float tn = (float) Math.hypot(travelX, travelZ);
+            if (tn > 1e-3f) { travelX /= tn; travelZ /= tn; }
+        }
+        float travelDeg = (float) Math.toDegrees(Math.atan2(travelX * -fwdZ + travelZ * fwdX, travelX * fwdX + travelZ * fwdZ));
+
         int best = -1;
         float bestScore = -1e9f;
         for (int k = 0; k < n; k++) {
             float deg = -MAX_DEG + k * STEP_DEG;
-            float s = clear[k] - STRAIGHT_BONUS_PER_DEG * Math.abs(deg);
+            float s = Math.min(clear[k], CLEAR_CAP_M) - STRAIGHT_BONUS_PER_DEG * Math.abs(deg)
+                    - OFF_TRAVEL_PER_DEG * Math.max(0f, Math.abs(deg - travelDeg) - FREE_TURN_DEG);
             // equal ways: go round the obstacle on its open side (virtual-room test 07: a chair
             // left of centre got "go left" because the left was simply checked first)
             if (sideHint != 0 && deg != 0 && Math.signum(deg) == sideHint) s += SIDE_HINT_M;
@@ -78,7 +96,8 @@ final class PathPlanner {
         if (Math.abs(keepDeg) <= MAX_DEG) {
             int kk = Math.round((keepDeg + MAX_DEG) / STEP_DEG);
             kk = Math.max(0, Math.min(n - 1, kk));
-            float keepScore = clear[kk] - STRAIGHT_BONUS_PER_DEG * Math.abs(keepDeg);
+            float keepScore = Math.min(clear[kk], CLEAR_CAP_M) - STRAIGHT_BONUS_PER_DEG * Math.abs(keepDeg)
+                    - OFF_TRAVEL_PER_DEG * Math.max(0f, Math.abs(keepDeg - travelDeg) - FREE_TURN_DEG);
             if (keepScore >= bestScore - KEEP_ROUTE_M && clear[kk] >= 1.0f) {
                 best = kk;
                 bestDeg = -MAX_DEG + kk * STEP_DEG;
@@ -90,12 +109,32 @@ final class PathPlanner {
         float rightX = -fwdZ, rightZ = fwdX;
         routeWorldX = (float) (fwdX * Math.cos(r) + rightX * Math.sin(r));
         routeWorldZ = (float) (fwdZ * Math.cos(r) + rightZ * Math.sin(r));
-        return new Plan(bestDeg, clear[best], straight, clear);
+        Plan p = new Plan(bestDeg, clear[best], straight, clear);
+        p.seenFree = seenFreeShare(map, camX, camZ, fwdX, fwdZ, bestDeg) >= 0.6f;
+        return p;
     }
 
     void reset() {
+        travelX = Float.NaN;
         routeDeg = 0f;
         routeWorldX = Float.NaN;
+    }
+
+    /** Share of the first 1.2 m of a way (body-wide) that the map has seen as floor. */
+    private static float seenFreeShare(OccupancyMap map, float camX, float camZ, float fwdX, float fwdZ, float deg) {
+        double r = Math.toRadians(deg);
+        float rightX = -fwdZ, rightZ = fwdX;
+        float dx = (float) (fwdX * Math.cos(r) + rightX * Math.sin(r));
+        float dz = (float) (fwdZ * Math.cos(r) + rightZ * Math.sin(r));
+        float px = -dz, pz = dx;
+        int n = 0, free = 0;
+        for (float s = START_M; s <= 1.2f; s += STEP_M) {
+            for (float o = -HALF_WIDTH_M; o <= HALF_WIDTH_M + 1e-3f; o += 0.125f) {
+                n++;
+                if (map.at(camX + s * dx + o * px, camZ + s * dz + o * pz) < OccupancyMap.FREE) free++;
+            }
+        }
+        return n == 0 ? 0f : free / (float) n;
     }
 
     private static float blockOffset;   // across-offset of what blocks the straight way (+ = right)

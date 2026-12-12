@@ -18,17 +18,28 @@ final class OccupancyMap {
     // Tuned after the Dec 12 test: reflection specks were piling up as ghost obstacles, so an
     // obstacle needs more agreeing hits, seeing clear floor wipes it faster, and memory is ~10 s.
     private static final float FADE_S = 10f;
-    private static final float OBSTACLE_HIT = 0.08f;
-    private static final float FLOOR_HIT = 0.10f;
-    static final float BLOCKED = 0.6f;             // score above this = blocked (≈8 net obstacle hits)
+    // Evidence is voted per cell per frame, not per depth point. Per point, a wall's face (which
+    // shares its 10 cm cells with the floor in front of it) was cancelled out by the floor points,
+    // so walls never showed up in the map and the planner routed through them (virtual-room test
+    // C02). Now a cell with a few obstacle points in a frame counts as obstacle for that frame,
+    // whatever floor is also in it; sporadic specks (fewer points) don't count at all.
+    private static final int OBSTACLE_MIN_POINTS = 3;
+    private static final int FLOOR_MIN_POINTS = 3;
+    private static final float OBSTACLE_HIT = 0.2f;     // per frame
+    private static final float FLOOR_HIT = 0.12f;       // per frame
+    static final float BLOCKED = 0.6f;             // score above this = blocked (3+ frames of obstacle)
     static final float FREE = -0.2f;
 
     private final float[] score = new float[N * N];
+    private final short[] obsCount = new short[N * N], floorCount = new short[N * N];
+    private final int[] touched = new int[N * N];
+    private int nTouched;
     private float originX = Float.NaN, originZ;   // world position of cell (0,0)'s corner
     private long lastFadeMs;
 
     /** Call once per frame before adding points: fades old evidence and keeps the user central. */
     void beginFrame(float camX, float camZ, long nowMs) {
+        endFrame();
         if (Float.isNaN(originX)) {
             originX = camX - N * CELL_M / 2f;
             originZ = camZ - N * CELL_M / 2f;
@@ -47,6 +58,7 @@ final class OccupancyMap {
     }
 
     private void shift(int sx, int sz) {
+        endFrame();
         float[] old = score.clone();
         java.util.Arrays.fill(score, 0f);
         for (int j = 0; j < N; j++) {
@@ -62,15 +74,29 @@ final class OccupancyMap {
         originZ += sz * CELL_M;
     }
 
-    void addObstacle(float wx, float wz) { add(wx, wz, OBSTACLE_HIT); }
+    void addObstacle(float wx, float wz) { count(wx, wz, true); }
 
-    void addFloor(float wx, float wz) { add(wx, wz, -FLOOR_HIT); }
+    void addFloor(float wx, float wz) { count(wx, wz, false); }
 
-    private void add(float wx, float wz, float v) {
+    private void count(float wx, float wz, boolean obstacle) {
         int i = (int) Math.floor((wx - originX) / CELL_M), j = (int) Math.floor((wz - originZ) / CELL_M);
         if (i < 0 || j < 0 || i >= N || j >= N) return;
         int k = j * N + i;
-        score[k] = Math.max(-1f, Math.min(1f, score[k] + v));
+        if (obsCount[k] == 0 && floorCount[k] == 0) touched[nTouched++] = k;
+        if (obstacle) { if (obsCount[k] < Short.MAX_VALUE) obsCount[k]++; }
+        else if (floorCount[k] < Short.MAX_VALUE) floorCount[k]++;
+    }
+
+    /** Applies this frame's votes. Called automatically by the next beginFrame(). */
+    void endFrame() {
+        for (int t = 0; t < nTouched; t++) {
+            int k = touched[t];
+            float v = obsCount[k] >= OBSTACLE_MIN_POINTS ? OBSTACLE_HIT
+                    : floorCount[k] >= FLOOR_MIN_POINTS ? -FLOOR_HIT : 0f;
+            score[k] = Math.max(-1f, Math.min(1f, score[k] + v));
+            obsCount[k] = 0; floorCount[k] = 0;
+        }
+        nTouched = 0;
     }
 
     /** Evidence at a world point: > BLOCKED blocked, < FREE free, in between unknown. Outside the map = 0. */
@@ -86,6 +112,9 @@ final class OccupancyMap {
     /** Forget everything (e.g. tracking lost: the world coordinates are no longer trustworthy). */
     void clear() {
         java.util.Arrays.fill(score, 0f);
+        java.util.Arrays.fill(obsCount, (short) 0);
+        java.util.Arrays.fill(floorCount, (short) 0);
+        nTouched = 0;
         originX = Float.NaN;
     }
 

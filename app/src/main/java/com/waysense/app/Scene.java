@@ -27,11 +27,14 @@ final class Scene {
     public float planDeg;            // + = to the right
     public float planClearM;
     public float straightClearM;
+    public boolean planSeenFree;     // the planned way starts over floor that was actually seen
 
     /** Floor height came from the depth points this frame (not assumed). */
     public boolean floorMeasured;
     /** 10 cm bands of the lane in which ordinary floor was seen (0..12). */
     public int floorBandsSeen;
+    /** Floor seen without a break from the user out to this distance (m). */
+    public float floorRunToM;
 
     /** A wall runs along one edge of the lane: -1 on the left, +1 on the right, 0 none. */
     public int wallAlongside;

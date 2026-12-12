@@ -63,7 +63,6 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
     private static final long HEARTBEAT_MS = 1000;
     private static final long STATUS_TIMEOUT_MS = 3000;
     private static final long BELT_FRESH_MS = 1500;
-    private static final int ULTRASONIC_RANGE_CM = 150;
 
     private GLSurfaceView surfaceView;
     private OverlayView overlay;
@@ -377,11 +376,12 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
             float[] snap = null;
             if (scene.hasPose && floorMap.isReady()) {
                 PathPlanner.Plan plan = planner.plan(floorMap, scene.camX, scene.camZ, scene.fwdX, scene.fwdZ,
-                        scene.centreBlocked ? (scene.nearestLateralM > 0 ? -1 : 1) : 0);
+                        scene.centreBlocked && Math.abs(scene.nearestLateralM) > 0.03f ? (scene.nearestLateralM > 0 ? -1 : 1) : 0);
                 scene.hasPlan = true;
                 scene.planDeg = plan.deg;
                 scene.planClearM = plan.clearM;
                 scene.straightClearM = plan.straightClearM;
+                scene.planSeenFree = plan.seenFree;
                 snap = new float[MiniMapView.SIZE * MiniMapView.SIZE];
                 floorMap.snapshot(scene.camX, scene.camZ, scene.fwdX, scene.fwdZ, MiniMapView.SIZE, snap);
             }
@@ -423,20 +423,7 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
     private void fuseBelt(Scene scene, long now) {
         Protocol.Status st = beltStatus;
         if (st == null || now - st.receivedAt > BELT_FRESH_MS) return;
-        // The belt's drop-off is a second opinion: overruled when depth clearly sees the floor
-        // carrying on along the lane (shiny floors fool the ultrasonic too).
-        boolean depthSeesFloor = scene.fromDepth && scene.floorMeasured && scene.floorBandsSeen >= 8;
-        if (st.has(Protocol.FLAG_DROP) && !depthSeesFloor) {
-            scene.dropOff = true;
-            scene.dropM = Math.min(scene.dropM, 1.2f);
-        }
-        int fwd = st.forwardCm;
-        if (!st.has(Protocol.FLAG_FWD_BLOCKED) && fwd >= 20 && fwd < ULTRASONIC_RANGE_CM) {
-            float m = fwd / 100f;
-            if (!scene.centreBlocked || m < scene.nearestM) scene.nearestM = m;
-            if (!scene.centreBlocked) scene.nearestLateralM = 0f;
-            scene.centreBlocked = true;
-        }
+        BeltFusion.apply(scene, st.has(Protocol.FLAG_DROP), st.has(Protocol.FLAG_FWD_BLOCKED), st.forwardCm);
     }
 
     /** Vibration for the current advice: same patterns as before (see PROTOCOL.md). */
@@ -450,6 +437,10 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
                 return a.action == NavigationAdvisor.Action.GO_LEFT
                         ? Protocol.vibrate(strength, 0, 0, 250) : Protocol.vibrate(0, 0, strength, 250);
             }
+            case CAUTION:                              // something ahead, not close: one soft centre tap
+                if (now - lastPulseAt < 1500) return null;
+                lastPulseAt = now;
+                return Protocol.vibrate(0, 60, 0, 120);
             case STOP:
                 if (a.dropOff) {                       // floor ends: all three, hard and fast
                     if (now - lastPulseAt < 300) return null;
@@ -468,6 +459,7 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         switch (a.action) {
             case GO_LEFT: return a.gentle ? DirectionView.Kind.BEAR_LEFT : DirectionView.Kind.LEFT;
             case GO_RIGHT: return a.gentle ? DirectionView.Kind.BEAR_RIGHT : DirectionView.Kind.RIGHT;
+            case CAUTION: return DirectionView.Kind.CAUTION;
             case STOP: return a.dropOff ? DirectionView.Kind.DROP : DirectionView.Kind.STOP;
             default: return DirectionView.Kind.AHEAD;
         }

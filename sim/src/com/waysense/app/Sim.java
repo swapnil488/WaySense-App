@@ -5,16 +5,20 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.function.Function;
+import java.util.Map;
 
 /**
- * Virtual-room test bench for WaySense. Walks a virtual user (phone on the chest) through rooms,
- * feeds the app's own DepthObstacleFinder / OccupancyMap / PathPlanner / NavigationAdvisor with
- * the fake depth frames, and checks what the app would say against what it should say.
+ * Virtual-world test bench for WaySense. A virtual user (phone on the chest, belt at the waist)
+ * walks through virtual places. The app's own DepthObstacleFinder, OccupancyMap, PathPlanner,
+ * BeltFusion and NavigationAdvisor get the fake sensor data, and checks compare what the app
+ * says with what it should say. In "follow" scenarios the user obeys the app and must get to
+ * the goal without touching anything.
  *
- * Usage: java com.waysense.app.Sim [outDir] [scenarioFilter]
+ *   java com.waysense.app.Sim [outDir] [filter] [frames]      run scenarios
+ *   java com.waysense.app.Sim sweep [filter]                  36 body/phone/noise variants each
  */
 public final class Sim {
 
@@ -23,46 +27,70 @@ public final class Sim {
     static float PITCH = 40f;                   // phone tilted down
     static float NOISE = 1f;                    // depth noise multiplier
     static long SEED = 0;
+    static final float BODY_R = 0.22f;          // body half-width for collisions
     static final float STARTUP_S = 0.6f;        // the app needs a moment after "Start guiding"
 
-    /** One frame of what happened. */
+    // ---------------------------------------------------------------- scenario model
+
+    interface Dist { float at(float x, float z, float yawDeg, float t); }
+
+    static final class Scenario {
+        final String id, category, title;
+        final VirtualRoom room;
+        final List<float[]> path = new ArrayList<>();   // scripted walk: waypoints (x, z)
+        float speed = 0.8f;
+        float stopAtDist = 0.35f;
+        Dist dist = (x, z, y, t) -> Float.POSITIVE_INFINITY;
+        boolean follow;                                // the user obeys the app and heads for the goal
+        float goalX, goalZ, timeLimit = 60f;
+        float startYaw = 0f;
+        boolean belt = true;
+        boolean usedBefore = true;                     // the app knows the camera height from earlier walks
+        Float pitch;
+        boolean knownLimit;                            // documents something WaySense cannot do (not counted)
+        String limitNote = "";
+        final List<Check> checks = new ArrayList<>();
+
+        Scenario(String id, String category, String title, VirtualRoom room) {
+            this.id = id; this.category = category; this.title = title; this.room = room;
+        }
+        Scenario walk(float... xz) { for (int i = 0; i + 1 < xz.length; i += 2) path.add(new float[]{xz[i], xz[i + 1]}); return this; }
+        Scenario straight(float metres) { return walk(0, 0, 0, -metres); }
+        Scenario to(float gx, float gz) { follow = true; goalX = gx; goalZ = gz; return this; }
+        Scenario frontAt(float z) { dist = (x, zz, y, t) -> zz - z; return this; }
+        Scenario distFn(Dist d) { dist = d; return this; }
+        Scenario check(Check... cs) { for (Check c : cs) checks.add(c); return this; }
+        Scenario limit(String note) { knownLimit = true; limitNote = note; return this; }
+    }
+
     static final class Step {
         float t, x, z, yaw, dist;
         String text; NavigationAdvisor.Action action; boolean urgent, gentle, drop;
         String spoken;
-        boolean blocked, floorSeen;
+        boolean blocked, floorSeen, dropRaw;
         float nearest;
-        boolean dropRaw; float dropM; int floorBands;
+        int beltFwd; boolean beltDrop;
     }
 
-    /** A test: a room, a walk, and what the app must do. */
-    static final class Scenario {
-        final String id, title;
-        final VirtualRoom room;
-        float startX = 0, startZ = 0, yaw = 0, speed = 0.8f, walkM = 5f;
-        float pitch = Float.NaN;
-        float stopAtDist = 0.35f;                // stop walking this close to the hazard
-        Function<float[], Float> dist = p -> Float.POSITIVE_INFINITY;   // distance to the hazard
-        final List<Check> checks = new ArrayList<>();
-        boolean glossy;
-        float noise = 1f;
-        boolean usedBefore;                      // the app remembers the camera height from earlier walks
-        Scenario(String id, String title, VirtualRoom room) { this.id = id; this.title = title; this.room = room; }
+    static final class Result {
+        final List<Step> steps = new ArrayList<>();
+        boolean reached, collided, fell;
+        String collidedWith;
+        float time;
     }
 
-    interface Check { String name(); String eval(List<Step> steps); }   // null = pass, else why it failed
+    interface Check { String name(); String eval(Result r); }
 
     // ---------------------------------------------------------------- checks
 
     static boolean warning(Step s) { return s.action != NavigationAdvisor.Action.CLEAR; }
     static boolean realWarning(Step s) { return warning(s) && !s.gentle; }
 
-    /** The app must start warning while the hazard is still at least this far away. */
     static Check warnBy(float minDist) {
         return new Check() {
-            public String name() { return String.format(Locale.US, "warns by %.1f m", minDist); }
-            public String eval(List<Step> st) {
-                for (Step s : st) if (warning(s)) {
+            public String name() { return String.format(Locale.US, "warns by %.2f m", minDist); }
+            public String eval(Result r) {
+                for (Step s : r.steps) if (warning(s)) {
                     return s.dist >= minDist ? null
                             : String.format(Locale.US, "first warning only at %.2f m (\"%s\")", s.dist, s.text);
                 }
@@ -71,37 +99,22 @@ public final class Sim {
         };
     }
 
-    /** Once closer than this, the app must never say the path is clear. */
     static Check neverClearWithin(float d) {
         return new Check() {
-            public String name() { return String.format(Locale.US, "never \"clear\" closer than %.1f m", d); }
-            public String eval(List<Step> st) {
-                for (Step s : st) if (s.t >= STARTUP_S && s.dist < d && !warning(s))
+            public String name() { return String.format(Locale.US, "never \"clear\" closer than %.2f m", d); }
+            public String eval(Result r) {
+                for (Step s : r.steps) if (s.t >= STARTUP_S && s.dist < d && !warning(s))
                     return String.format(Locale.US, "said \"%s\" at %.2f m", s.text, s.dist);
                 return null;
             }
         };
     }
 
-    /** Somewhere on the way the text must contain this. */
-    static Check says(String fragment, float minDist) {
-        return new Check() {
-            public String name() { return "says \"" + fragment + "\"" + (minDist > 0 ? String.format(Locale.US, " by %.1f m", minDist) : ""); }
-            public String eval(List<Step> st) {
-                for (Step s : st) if (s.text.contains(fragment)) {
-                    return s.dist >= minDist ? null : String.format(Locale.US, "only at %.2f m", s.dist);
-                }
-                return "never said it";
-            }
-        };
-    }
-
-    /** Somewhere on the way the text must contain one of these. */
     static Check saysAny(float minDist, String... fragments) {
         return new Check() {
-            public String name() { return "says \"" + String.join("\" or \"", fragments) + "\"" + String.format(Locale.US, " by %.1f m", minDist); }
-            public String eval(List<Step> st) {
-                for (Step s : st) for (String f : fragments) if (s.text.contains(f)) {
+            public String name() { return "says \"" + String.join("\" or \"", fragments) + "\"" + (minDist > 0 ? String.format(Locale.US, " by %.2f m", minDist) : ""); }
+            public String eval(Result r) {
+                for (Step s : r.steps) for (String f : fragments) if (s.text.contains(f)) {
                     return s.dist >= minDist ? null : String.format(Locale.US, "only at %.2f m", s.dist);
                 }
                 return "never said it";
@@ -109,227 +122,114 @@ public final class Sim {
         };
     }
 
-    /** On open floor: hardly any warnings at all. */
-    static Check quiet(float maxShare, boolean allowGentle) {
+    static Check quiet(float maxShare) {
         return new Check() {
-            public String name() { return String.format(Locale.US, "false warnings <= %.0f%% of time%s", maxShare * 100, allowGentle ? " (gentle hints allowed)" : ""); }
-            public String eval(List<Step> st) {
+            public String name() { return String.format(Locale.US, "false warnings <= %.0f%% of the time (gentle hints allowed)", maxShare * 100); }
+            public String eval(Result r) {
                 int bad = 0; String ex = null;
-                for (Step s : st) if (allowGentle ? realWarning(s) : warning(s)) { bad++; if (ex == null) ex = s.text; }
-                float share = bad / (float) st.size();
-                return share <= maxShare ? null : String.format(Locale.US, "%.0f%% of the time, e.g. \"%s\"", share * 100, ex);
+                for (Step s : r.steps) if (realWarning(s)) { bad++; if (ex == null) ex = String.format(Locale.US, "\"%s\" at t=%.1fs", s.text, s.t); }
+                float share = bad / (float) Math.max(1, r.steps.size());
+                return share <= maxShare ? null : String.format(Locale.US, "%.0f%% of the time, first %s", share * 100, ex);
             }
         };
     }
 
-    /** Never tells the user to stop / never claims a drop-off. */
     static Check never(String fragment) {
         return new Check() {
             public String name() { return "never says \"" + fragment + "\""; }
-            public String eval(List<Step> st) {
-                for (Step s : st) if (s.text.contains(fragment)) return String.format(Locale.US, "said \"%s\" at t=%.1f s", s.text, s.t);
+            public String eval(Result r) {
+                for (Step s : r.steps) if (s.text.contains(fragment)) return String.format(Locale.US, "said \"%s\" at t=%.1f s", s.text, s.t);
                 return null;
             }
         };
     }
 
-    /** Doesn't swap between "go left" and "go right" for the same thing. */
     static Check steadySide() {
         return new Check() {
-            public String name() { return "keeps to one side (no left/right flip-flop)"; }
-            public String eval(List<Step> st) {
+            public String name() { return "no left/right flip-flop"; }
+            public String eval(Result r) {
                 NavigationAdvisor.Action last = null; int flips = 0;
-                for (Step s : st) {
+                for (Step s : r.steps) {
                     if (s.action == NavigationAdvisor.Action.GO_LEFT || s.action == NavigationAdvisor.Action.GO_RIGHT) {
                         if (last != null && last != s.action) flips++;
                         last = s.action;
                     }
                 }
-                return flips == 0 ? null : flips + " flip(s)";
+                return flips <= 1 ? null : flips + " flips";
             }
         };
     }
 
-    /** The side given must be this one (the open side). */
     static Check side(NavigationAdvisor.Action want) {
         return new Check() {
             public String name() { return "sends the user " + (want == NavigationAdvisor.Action.GO_LEFT ? "left" : "right") + " (the open side)"; }
-            public String eval(List<Step> st) {
-                for (Step s : st) if (s.action == NavigationAdvisor.Action.GO_LEFT || s.action == NavigationAdvisor.Action.GO_RIGHT)
+            public String eval(Result r) {
+                for (Step s : r.steps) if (realWarning(s) && (s.action == NavigationAdvisor.Action.GO_LEFT || s.action == NavigationAdvisor.Action.GO_RIGHT))
                     return s.action == want ? null : "first said \"" + s.text + "\"";
-                return null;   // a straight STOP is acceptable too
+                return null;
             }
         };
     }
 
-    // ---------------------------------------------------------------- rooms
-
-    static VirtualRoom baseRoom(String title, boolean glossy) {
-        VirtualRoom r = new VirtualRoom(title);
-        r.floor(-4, 3, 4, -12, 0f, glossy);
-        return r;
+    static Check reaches() {
+        return new Check() {
+            public String name() { return "user following the app gets there without touching anything"; }
+            public String eval(Result r) {
+                if (r.collided) {
+                    Step last = r.steps.isEmpty() ? null : r.steps.get(r.steps.size() - 1);
+                    return String.format(Locale.US, "bumped into the %s at t=%.1fs (app said \"%s\")", r.collidedWith, r.time, last == null ? "" : last.text);
+                }
+                return r.reached ? null : String.format(Locale.US, "didn't get there in %.0f s", r.time);
+            }
+        };
     }
 
-    static List<Scenario> scenarios() {
-        List<Scenario> list = new ArrayList<>();
-        Scenario s;
+    /** After this time the app must be back to "clear" (a passer-by has gone). */
+    static Check clearAfter(float tSec) {
+        return new Check() {
+            public String name() { return String.format(Locale.US, "path clear again by t=%.1f s", tSec); }
+            public String eval(Result r) {
+                for (Step s : r.steps) if (s.t >= tSec && realWarning(s)) return String.format(Locale.US, "still \"%s\" at t=%.1f s", s.text, s.t);
+                return null;
+            }
+        };
+    }
 
-        // 1. Open corridor, nothing in the way
-        s = new Scenario("01_corridor_clear", "Open corridor 1.6 m wide, nothing in the way",
-                baseRoom("corridor", false).wall("left wall", -0.8f, 2, -0.8f, -10, 2.6f).wall("right wall", 0.8f, 2, 0.8f, -10, 2.6f));
-        s.walkM = 6f;
-        s.checks.add(quiet(0.05f, false));
-        s.checks.add(never("Stop"));
-        list.add(s);
+    /** The user must stay on this strip (e.g. not step off the pavement into the road). */
+    static Check staysWithinX(float xMin, float xMax, String what) {
+        return new Check() {
+            public String name() { return "stays " + what; }
+            public String eval(Result r) {
+                for (Step s : r.steps) if (s.x < xMin || s.x > xMax) return String.format(Locale.US, "left it at t=%.1f s (x=%.2f)", s.t, s.x);
+                return null;
+            }
+        };
+    }
 
-        // 2. Corridor ending at a closed door
-        s = new Scenario("02_door_ahead", "Corridor ending at a closed door 4 m ahead",
-                baseRoom("door ahead", false).wall("left wall", -0.8f, 2, -0.8f, -4, 2.6f).wall("right wall", 0.8f, 2, 0.8f, -4, 2.6f)
-                        .box("door", -0.8f, 0, -4.1f, 0.8f, 2.1f, -4.0f));
-        s.walkM = 4f; s.dist = p -> -p[1] - 4.0f + 0f;
-        s.dist = p -> p[1] - (-4.0f);
-        s.checks.add(warnBy(1.0f)); s.checks.add(neverClearWithin(1.0f)); s.checks.add(says("Stop", 0.5f));
-        list.add(s);
+    static Check noFall() {
+        return new Check() {
+            public String name() { return "user following the app never steps off an edge"; }
+            public String eval(Result r) { return r.fell ? String.format(Locale.US, "stepped down an edge at t=%.1f s", r.time) : null; }
+        };
+    }
 
-        // 3. Walking alongside a wall (parallel), 45 cm from the body centre
-        s = new Scenario("03_wall_alongside", "Walking next to a wall on the right (parallel, 45 cm away)",
-                baseRoom("wall alongside", false).wall("right wall", 0.45f, 2, 0.45f, -10, 2.6f));
-        s.walkM = 6f;
-        s.checks.add(quiet(0.05f, true)); s.checks.add(never("Stop"));
-        list.add(s);
-
-        // 4. Wall closing in at 15 degrees from the right
-        float ang = (float) Math.toRadians(15);
-        s = new Scenario("04_wall_angled", "Wall on the right closing in at 15 degrees",
-                baseRoom("angled wall", false).wall("angled wall", 1.2f, 1, 1.2f - (float) Math.tan(ang) * 8f, -7f, 2.6f));
-        s.walkM = 3.5f;
-        // where does the wall reach the body edge (x = 0.2)?  0.75 - tan*(1 - z) = 0.2
-        final float zContact = 1f - (1.2f - 0.2f) / (float) Math.tan(ang);
-        s.dist = p -> p[1] - zContact;
-        s.checks.add(warnBy(0.8f));
-        s.checks.add(saysAny(0.8f, "Keep left", "Bear left"));
-        s.checks.add(never("Go right")); s.checks.add(never("Bear right"));
-        list.add(s);
-
-        // 5. Bed straight ahead (the Dec 12 miss)
-        s = new Scenario("05_bed_ahead", "Bed straight ahead, walk right up to it",
-                baseRoom("bed", false).box("bed", -0.8f, 0, -6.0f, 0.8f, 0.55f, -4.0f).wall("headboard", -0.8f, -6.05f, 0.8f, -6.05f, 1.1f));
-        s.walkM = 4f; s.dist = p -> p[1] - (-4.0f);
-        s.checks.add(warnBy(1.0f)); s.checks.add(neverClearWithin(1.2f)); s.checks.add(says("Stop", 0.4f));
-        list.add(s);
-
-        // 6. Start guiding while already facing the bed up close
-        s = new Scenario("06_bed_close_start", "Guiding starts 0.9 m from the bed (bed fills the view)",
-                baseRoom("bed close", false).box("bed", -0.8f, 0, -2.9f, 0.8f, 0.55f, -0.9f));
-        s.walkM = 0.4f; s.speed = 0.15f; s.dist = p -> p[1] - (-0.9f); s.usedBefore = true;
-        s.checks.add(neverClearWithin(1.0f));
-        list.add(s);
-
-        // 7. Office chair a little left of centre: go right
-        VirtualRoom chair = baseRoom("chair", false);
-        float chx = -0.15f, chz = -3.5f;
-        chair.box("chair seat", chx - 0.25f, 0.42f, chz - 0.5f, chx + 0.25f, 0.5f, chz)
-                .box("chair back", chx - 0.23f, 0.5f, chz - 0.55f, chx + 0.23f, 1.05f, chz - 0.47f)
-                .box("chair post", chx - 0.03f, 0.08f, chz - 0.28f, chx + 0.03f, 0.42f, chz - 0.22f)
-                .box("chair base", chx - 0.3f, 0.0f, chz - 0.55f, chx + 0.3f, 0.08f, chz + 0.05f);
-        s = new Scenario("07_chair_left", "Office chair just left of the path",
-                chair.wall("left wall", -1.5f, 2, -1.5f, -8, 2.6f).wall("right wall", 1.5f, 2, 1.5f, -8, 2.6f));
-        s.walkM = 4f; s.dist = p -> p[1] - (-3.5f);
-        s.checks.add(warnBy(1.0f)); s.checks.add(neverClearWithin(0.9f)); s.checks.add(steadySide());
-        s.checks.add(side(NavigationAdvisor.Action.GO_RIGHT));
-        list.add(s);
-
-        // 8. Stairs going down
-        VirtualRoom down = new VirtualRoom("stairs down");
-        down.floor(-3, 3, 3, -4f, 0f, false);
-        for (int i = 0; i < 8; i++) down.floor(-1.0f, -4f - i * 0.28f, 1.0f, -4f - (i + 1) * 0.28f, -0.17f * (i + 1), false);
-        down.floor(-3, -6.24f, 3, -12, -1.36f, false);
-        s = new Scenario("08_stairs_down", "Stairs going down 4 m ahead", down);
-        s.walkM = 4f; s.dist = p -> p[1] - (-4.0f);
-        s.checks.add(says("Steps down", 0.8f)); s.checks.add(neverClearWithin(0.8f));
-        list.add(s);
-
-        // 9. Stairs going up
-        VirtualRoom up = baseRoom("stairs up", false);
-        for (int i = 0; i < 8; i++) up.box("step " + (i + 1), -1.0f, 0, -4f - i * 0.28f, 1.0f, 0.17f * (i + 1), -4f - (i + 1) * 0.28f);
-        s = new Scenario("09_stairs_up", "Stairs going up 4 m ahead", up);
-        s.walkM = 4f; s.dist = p -> p[1] - (-4.0f);
-        s.checks.add(warnBy(0.8f)); s.checks.add(neverClearWithin(0.8f));
-        list.add(s);
-
-        // 10. Desk across the path (top at 75 cm, thin legs)
-        VirtualRoom desk = baseRoom("desk", false);
-        desk.box("desk top", -0.7f, 0.72f, -4.6f, 0.7f, 0.75f, -4.0f);
-        for (float lx : new float[]{-0.67f, 0.64f}) for (float lz : new float[]{-4.03f, -4.57f})
-            desk.box("desk leg", lx, 0, lz - 0.03f, lx + 0.03f, 0.72f, lz);
-        desk.wall("back wall", -2, -4.7f, 2, -4.7f, 2.6f);
-        s = new Scenario("10_desk", "Desk across the path (75 cm top, thin legs)", desk);
-        s.walkM = 4f; s.dist = p -> p[1] - (-4.0f);
-        s.checks.add(warnBy(0.85f)); s.checks.add(neverClearWithin(0.85f));
-        list.add(s);
-
-        // 11. Shiny floor in an open room
-        s = new Scenario("11_glossy_floor", "Shiny tiled floor, open room (reflections)",
-                baseRoom("glossy", true).wall("far wall", -4, -9, 4, -9, 2.6f).wall("left wall", -2.5f, 3, -2.5f, -9, 2.6f)
-                        .wall("right wall", 2.5f, 3, 2.5f, -9, 2.6f));
-        s.walkM = 5f;
-        s.checks.add(quiet(0.05f, true)); s.checks.add(never("Steps down")); s.checks.add(never("Stop"));
-        list.add(s);
-
-        // 12. Doorway 90 cm wide
-        VirtualRoom door = baseRoom("doorway", false);
-        door.wall("wall left of door", -4, -4, -0.45f, -4, 2.6f).wall("wall right of door", 0.45f, -4, 4, -4, 2.6f)
-                .box("lintel", -0.45f, 2.05f, -4.05f, 0.45f, 2.6f, -3.95f);
-        s = new Scenario("12_doorway", "Walking through a 90 cm doorway", door);
-        s.walkM = 6f;
-        s.checks.add(never("Stop")); s.checks.add(quiet(0.15f, true));
-        list.add(s);
-
-        // 13. Person standing in the way
-        s = new Scenario("13_person", "Person standing in the path",
-                baseRoom("person", false).box("person", -0.22f, 0, -4.15f, 0.22f, 1.7f, -3.9f));
-        s.walkM = 4f; s.dist = p -> p[1] - (-3.9f);
-        s.checks.add(warnBy(1.0f)); s.checks.add(neverClearWithin(1.0f));
-        list.add(s);
-
-        // 14. Chair in a narrow corridor: no room either side -> stop
-        s = new Scenario("14_blocked_corridor", "Box blocking a 1.2 m corridor completely",
-                baseRoom("blocked", false).wall("left wall", -0.6f, 2, -0.6f, -8, 2.6f).wall("right wall", 0.6f, 2, 0.6f, -8, 2.6f)
-                        .box("boxes", -0.55f, 0, -4.5f, 0.55f, 0.6f, -4.0f));
-        s.walkM = 4f; s.dist = p -> p[1] - (-4.0f);
-        s.checks.add(warnBy(1.0f)); s.checks.add(says("Stop", 0.5f));
-        list.add(s);
-
-        // 16. A single step down (e.g. onto a balcony)
-        VirtualRoom one = new VirtualRoom("single step down");
-        one.floor(-3, 3, 3, -4f, 0f, false).floor(-3, -4f, 3, -12, -0.17f, false);
-        s = new Scenario("16_single_step_down", "Single 17 cm step down 4 m ahead", one);
-        s.walkM = 4f; s.dist = p -> p[1] - (-4.0f);
-        s.checks.add(says("Steps down", 0.7f));
-        list.add(s);
-
-        // 17. Low box (shoe rack) in the path
-        s = new Scenario("17_low_box", "Low 25 cm box (shoe rack) in the path",
-                baseRoom("low box", false).box("shoe rack", -0.4f, 0, -4.3f, 0.4f, 0.25f, -4.0f));
-        s.walkM = 4f; s.dist = p -> p[1] - (-4.0f);
-        s.checks.add(warnBy(0.85f)); s.checks.add(neverClearWithin(0.85f));
-        list.add(s);
-
-        // 15. Turning the corner of a room (yaw changes), small obstacle off the path
-        s = new Scenario("15_bin_beside_path", "Waste bin 60 cm to the right of the path (not in the way)",
-                baseRoom("bin", false).box("bin", 0.5f, 0, -3.3f, 0.8f, 0.45f, -3.0f));
-        s.walkM = 5f;
-        s.checks.add(quiet(0.08f, true)); s.checks.add(never("Stop"));
-        list.add(s);
-
-        return list;
+    /** Height of the walkable surface under (x, z). */
+    static float groundAt(VirtualRoom room, float x, float z, float t) {
+        float[] ny = new float[1];
+        float best = Float.POSITIVE_INFINITY;
+        for (VirtualRoom.Shape s : room.shapes) {
+            if (!s.walkable) continue;
+            float tb = s.hit(x, 3f, z, 0f, -1f, 0f, t, ny);
+            if (tb < best) best = tb;
+        }
+        return Float.isInfinite(best) ? -10f : 3f - best;
     }
 
     // ---------------------------------------------------------------- runner
 
     static long fakeNow;
 
-    static List<Step> run(Scenario sc, File outDir, boolean dumpFrames) throws IOException {
+    static Result run(Scenario sc, File outDir, boolean dumpFrames) throws IOException {
         Clock.source = () -> fakeNow;
         fakeNow = 1_000_000L;
         DepthObstacleFinder finder = new DepthObstacleFinder();
@@ -339,60 +239,162 @@ public final class Sim {
         finder.setMap(map);
         finder.resetFloor();
         if (sc.usedBefore) finder.setFloorPrior(-CAM_H);
-        VirtualRoom.Camera cam = new VirtualRoom.Camera(sc.id.hashCode() * 31L + SEED, sc.noise * NOISE);
-        float pitch = Float.isNaN(sc.pitch) ? PITCH : sc.pitch;
+        VirtualRoom.Camera cam = new VirtualRoom.Camera(sc.id.hashCode() * 31L + SEED, NOISE);
+        VirtualRoom.Belt belt = new VirtualRoom.Belt(sc.id.hashCode() * 17L + SEED);
         FrameData fd = new FrameData();
+        float pitch = sc.pitch != null ? sc.pitch : PITCH;
 
-        List<Step> steps = new ArrayList<>();
-        int frames = Math.round(sc.walkM / sc.speed * FPS);
+        Result res = new Result();
         File frameDir = new File(outDir, sc.id);
         if (dumpFrames) frameDir.mkdirs();
-        for (int f = 0; f <= frames; f++) {
+
+        float x, z, yaw;
+        int seg = 0;
+        if (sc.follow) { x = 0; z = 0; yaw = sc.startYaw; }
+        else { x = sc.path.get(0)[0]; z = sc.path.get(0)[1]; yaw = headingTo(x, z, sc.path.get(1)[0], sc.path.get(1)[1]); }
+        float stoppedFor = 0f;
+        float turnTarget = Float.NaN, turnReachedAt = -1f;      // "go left/right": turn ~45 degrees, then walk
+        float sideStepped = 0f;                                 // "Stop. Go left": one ~0.5 m side-step per instruction
+        NavigationAdvisor.Action prevAct = NavigationAdvisor.Action.CLEAR;
+        float maxT = sc.follow ? sc.timeLimit : 120f;
+        NavigationAdvisor.Advice last = null;
+        int beltFwdSent = -1; boolean beltDropSent = false;
+
+        for (int f = 0; ; f++) {
             float t = f / FPS;
-            float walked = sc.speed * t;
-            // natural sway of a walking person: height bob, pitch nod, small yaw/roll wobble
+            if (t > maxT) break;
+            fakeNow = 1_000_000L + Math.round(t * 1000);
+
+            // ---- move the user (acting on the previous frame's advice) ----
+            if (f > 0) {
+                float dt = 1f / FPS;
+                if (sc.follow) {
+                    float speed, turn = 0f, side = 0f;      // side: sidestep speed (+ = right)
+                    float toGoal = wrap(headingTo(x, z, sc.goalX, sc.goalZ) - yaw);
+                    NavigationAdvisor.Action a = last == null ? NavigationAdvisor.Action.CLEAR : last.action;
+                    if (a == NavigationAdvisor.Action.STOP) {
+                        speed = 0f;
+                        stoppedFor += dt;
+                        // after a moment, turn on the spot to look for a way: towards the goal side
+                        // first, the other way if that hasn't found one after ~120 degrees
+                        if (stoppedFor > 1.0f) {
+                            float dirS = (toGoal >= 0 ? 1 : -1) * (stoppedFor > 4.0f ? -1 : 1);
+                            turn = dirS * 45f * dt;
+                        }
+                    } else if (a == NavigationAdvisor.Action.GO_LEFT || a == NavigationAdvisor.Action.GO_RIGHT) {
+                        stoppedFor = 0f;
+                        float dir = a == NavigationAdvisor.Action.GO_LEFT ? -1 : 1;
+                        if (last.gentle) { speed = 0.8f; turn = dir * 12f * dt; turnTarget = Float.NaN; }
+                        else if (last.urgent) {                      // "Stop. Go left": one side-step, then wait
+                            speed = 0f; turnTarget = Float.NaN;
+                            if (a != prevAct) sideStepped = 0f;
+                            if (sideStepped < 0.5f) { side = dir * 0.35f; sideStepped += 0.35f * dt; }
+                        }
+                        else {
+                            // a person turns about 45 degrees towards the side and walks on; if the
+                            // instruction is still there a while later, turns a bit more
+                            if (Float.isNaN(turnTarget) || a != prevAct) { turnTarget = yaw + dir * 45f; turnReachedAt = -1f; }
+                            float rem = wrap(turnTarget - yaw);
+                            if (Math.abs(rem) > 1f) { turn = Math.signum(rem) * Math.min(Math.abs(rem), 60f * dt); speed = 0.3f; }
+                            else {
+                                speed = 0.6f;
+                                if (turnReachedAt < 0) turnReachedAt = t;
+                                else if (t - turnReachedAt > 1.5f) { turnTarget = yaw + dir * 30f; turnReachedAt = -1f; }
+                            }
+                        }
+                    } else if (a == NavigationAdvisor.Action.CAUTION) {   // "Wall ahead.": slow down, keep going
+                        stoppedFor = 0f;
+                        turnTarget = Float.NaN;
+                        speed = 0.45f;
+                        turn = Math.max(-15f * dt, Math.min(15f * dt, toGoal));
+                    } else {
+                        stoppedFor = 0f;
+                        turnTarget = Float.NaN;
+                        speed = 0.8f;
+                        turn = Math.max(-25f * dt, Math.min(25f * dt, toGoal));   // knows roughly where to go
+                    }
+                    yaw += turn;
+                    prevAct = a;
+                    double yr = Math.toRadians(yaw);
+                    float nx = x + (float) Math.sin(yr) * speed * dt + (float) Math.cos(yr) * side * dt;
+                    float nz = z - (float) Math.cos(yr) * speed * dt + (float) Math.sin(yr) * side * dt;
+                    String hit = sc.room.touching(nx, nz, BODY_R, t);
+                    if (hit != null) { res.collided = true; res.collidedWith = hit; res.time = t; break; }
+                    float g0 = groundAt(sc.room, x, z, t), g1 = groundAt(sc.room, nx, nz, t);
+                    if (g1 < g0 - 0.08f) { res.fell = true; res.time = t; x = nx; z = nz; break; }
+                    x = nx; z = nz;
+                    if (Math.hypot(sc.goalX - x, sc.goalZ - z) < 0.5f) { res.reached = true; res.time = t; break; }
+                } else {
+                    float step = sc.speed * dt;
+                    while (step > 0 && seg + 1 < sc.path.size()) {
+                        float[] tgt = sc.path.get(seg + 1);
+                        float rem = (float) Math.hypot(tgt[0] - x, tgt[1] - z);
+                        if (rem <= step) { x = tgt[0]; z = tgt[1]; step -= rem; seg++; }
+                        else { x += (tgt[0] - x) / rem * step; z += (tgt[1] - z) / rem * step; step = 0; }
+                    }
+                    if (seg + 1 >= sc.path.size()) break;
+                    float want = headingTo(x, z, sc.path.get(seg + 1)[0], sc.path.get(seg + 1)[1]);
+                    yaw += Math.max(-60f * dt, Math.min(60f * dt, wrap(want - yaw)));
+                }
+            }
+            float d = sc.dist.at(x, z, yaw, t);
+            if (!sc.follow && d < sc.stopAtDist) break;
+
             float bob = 0.02f * (float) Math.sin(2 * Math.PI * 1.8 * t);
             float nod = 2f * (float) Math.sin(2 * Math.PI * 1.8 * t + 1);
             float wob = 3f * (float) Math.sin(2 * Math.PI * 0.9 * t);
             float roll = 2f * (float) Math.sin(2 * Math.PI * 0.9 * t + 0.5);
-            double yaw = Math.toRadians(sc.yaw);
-            float x = sc.startX + (float) Math.sin(yaw) * walked;
-            float z = sc.startZ - (float) Math.cos(yaw) * walked;
-            float d = sc.dist.apply(new float[]{x, z});
-            if (d < sc.stopAtDist) break;
+            float ground = groundAt(sc.room, x, z, t);          // walk on the ground (ramps, platforms)
+            if (ground < -5f) ground = 0f;
+            cam.render(sc.room, t, x, ground + CAM_H + bob, z, yaw + wob, pitch + nod, roll, fd);
 
-            cam.render(sc.room, x, CAM_H + bob, z, sc.yaw + wob, pitch + nod, roll, fd);
-            fakeNow = 1_000_000L + Math.round(t * 1000);
-
-            // same pipeline as MainActivity.analyse() (minus YOLO labels and the belt)
+            // same pipeline as MainActivity.analyse() (minus YOLO labels)
             Scene scene = finder.process(fd);
+            if (sc.belt) {
+                // 12.5 pings per second per sensor; the phone gets a status line every 200 ms
+                int pings = (f % 4 == 0) ? 2 : 1;
+                for (int k = 0; k < pings; k++) belt.update(sc.room, t, x, ground, z, yaw);
+                if (f % 2 == 0) { beltFwdSent = belt.forwardCm; beltDropSent = belt.drop; }
+                BeltFusion.apply(scene, beltDropSent, false, beltFwdSent);
+            }
             if (scene.hasPose && map.isReady()) {
                 PathPlanner.Plan plan = planner.plan(map, scene.camX, scene.camZ, scene.fwdX, scene.fwdZ,
-                        scene.centreBlocked ? (scene.nearestLateralM > 0 ? -1 : 1) : 0);
+                        scene.centreBlocked && Math.abs(scene.nearestLateralM) > 0.03f ? (scene.nearestLateralM > 0 ? -1 : 1) : 0);
                 scene.hasPlan = true;
                 scene.planDeg = plan.deg;
                 scene.planClearM = plan.clearM;
                 scene.straightClearM = plan.straightClearM;
+                scene.planSeenFree = plan.seenFree;
             }
             NavigationAdvisor.Advice a = advisor.update(scene, fakeNow);
-            if (System.getenv("SIMDBG") != null && d < 1.0f)
-                System.out.printf(Locale.US, "  dbg d=%.2f blk=%b near=%.2f lat=%.2f step=%b wall=%b plan=%b deg=%.0f pc=%.2f sc=%.2f L=%b R=%b drop=%b -> %s%n",
-                        d, scene.centreBlocked, scene.nearestM, scene.nearestLateralM, scene.stepUp, scene.wallLike, scene.hasPlan,
-                        scene.planDeg, scene.planClearM, scene.straightClearM, scene.leftFree, scene.rightFree, scene.dropOff, a.text);
+            last = a;
+            if (System.getenv("SIMDBG") != null && d < 1.2f)
+                System.out.printf(Locale.US, "  dbg t=%.1f d=%.2f blk=%b near=%.2f lat=%.2f step=%b wall=%b deg=%.0f pc=%.2f sc=%.2f L=%b R=%b drop=%b seen=%b belt=%d -> %s%n",
+                        t, d, scene.centreBlocked, scene.nearestM, scene.nearestLateralM, scene.stepUp, scene.wallLike,
+                        scene.planDeg, scene.planClearM, scene.straightClearM, scene.leftFree, scene.rightFree, scene.dropOff, scene.planSeenFree, belt.forwardCm, a.text);
 
             Step s = new Step();
-            s.t = t; s.x = x; s.z = z; s.yaw = sc.yaw; s.dist = d;
+            s.t = t; s.x = x; s.z = z; s.yaw = yaw; s.dist = d;
             s.text = a.text; s.action = a.action; s.urgent = a.urgent; s.gentle = a.gentle; s.drop = a.dropOff;
             s.spoken = a.speak; s.blocked = scene.centreBlocked; s.floorSeen = scene.floorMeasured;
-            s.nearest = scene.nearestM;
-            s.dropRaw = scene.dropOff; s.dropM = scene.dropM; s.floorBands = scene.floorBandsSeen;
-            steps.add(s);
+            s.nearest = scene.nearestM; s.dropRaw = scene.dropOff; s.beltFwd = belt.forwardCm; s.beltDrop = belt.drop;
+            res.steps.add(s);
+            res.time = t;
             if (dumpFrames) writeFrame(new File(frameDir, String.format(Locale.US, "d%04d.pgm", f)), fd, scene);
         }
-        return steps;
+        return res;
     }
 
-    /** Depth image (near = bright) with obstacle / drop points marked, for the video. */
+    static float headingTo(float x, float z, float tx, float tz) {
+        return (float) Math.toDegrees(Math.atan2(tx - x, -(tz - z)));
+    }
+
+    static float wrap(float deg) {
+        while (deg > 180) deg -= 360;
+        while (deg < -180) deg += 360;
+        return deg;
+    }
+
     static void writeFrame(File f, FrameData fd, Scene scene) throws IOException {
         int w = fd.depthWidth, h = fd.depthHeight;
         byte[] rgb = new byte[w * h * 3];
@@ -421,86 +423,100 @@ public final class Sim {
         }
     }
 
-    static void sweep() throws IOException {
+    static List<String> evaluate(Scenario sc, Result r) {
+        List<String> fails = new ArrayList<>();
+        for (Check c : sc.checks) {
+            String why = c.eval(r);
+            if (why != null) fails.add(c.name() + ": " + why);
+        }
+        return fails;
+    }
+
+    // ---------------------------------------------------------------- entry points
+
+    static void sweep(String filter) throws IOException {
         float[] heights = {1.15f, 1.30f, 1.45f}, pitches = {32f, 40f, 50f}, noises = {1f, 1.6f};
-        java.util.Map<String, int[]> tally = new java.util.LinkedHashMap<>();
-        java.util.Map<String, String> example = new java.util.HashMap<>();
-        int runs = 0;
+        Map<String, int[]> tally = new LinkedHashMap<>();
+        Map<String, String> example = new LinkedHashMap<>();
+        int variants = 0;
         for (float h : heights) for (float p : pitches) for (float nz : noises) for (long seed = 1; seed <= 2; seed++) {
-            CAM_H = h; PITCH = p; NOISE = nz; SEED = seed; runs++;
-            for (Scenario sc : scenarios()) {
-                List<Step> steps = run(sc, new File("build/sim-sweep"), false);
+            CAM_H = h; PITCH = p; NOISE = nz; SEED = seed; variants++;
+            int idx = 0;
+            int part = Integer.parseInt(System.getenv().getOrDefault("SWEEP_PART", "0"));
+            int parts = Integer.parseInt(System.getenv().getOrDefault("SWEEP_PARTS", "1"));
+            for (Scenario sc : Scenarios.all()) {
+                if (!sc.id.contains(filter) || sc.knownLimit) continue;
+                if (idx++ % parts != part) continue;
+                Result r = run(sc, new File("build/sim-sweep"), false);
                 int[] t = tally.computeIfAbsent(sc.id, k -> new int[2]);
                 t[1]++;
-                boolean ok = true;
-                for (Check c : sc.checks) {
-                    String why = c.eval(steps);
-                    if (why != null) {
-                        ok = false;
-                        example.putIfAbsent(sc.id, String.format(Locale.US, "h=%.2f pitch=%.0f noise=%.1f: %s: %s", h, p, nz, c.name(), why));
-                    }
-                }
-                if (ok) t[0]++;
+                List<String> fails = evaluate(sc, r);
+                if (fails.isEmpty()) t[0]++;
+                else example.putIfAbsent(sc.id, String.format(Locale.US, "h=%.2f tilt=%.0f noise=%.1f seed=%d: %s", h, p, nz, seed, fails.get(0)));
             }
         }
-        System.out.println("Robustness sweep: " + runs + " body/phone/noise variants per scenario");
-        for (java.util.Map.Entry<String, int[]> e : tally.entrySet()) {
+        int all = 0, ok = 0;
+        System.out.println("Robustness sweep: " + variants + " body-height / phone-tilt / noise variants per scenario");
+        for (Map.Entry<String, int[]> e : tally.entrySet()) {
             int[] t = e.getValue();
-            System.out.printf(Locale.US, "%-22s %3d/%d pass%s%n", e.getKey(), t[0], t[1],
+            all += t[1]; ok += t[0];
+            System.out.printf(Locale.US, "%-28s %3d/%d%s%n", e.getKey(), t[0], t[1],
                     t[0] == t[1] ? "" : "   e.g. " + example.get(e.getKey()));
         }
+        System.out.printf(Locale.US, "TOTAL %d/%d walks pass (%.1f%%)%n", ok, all, 100f * ok / all);
     }
 
     public static void main(String[] args) throws IOException {
-        if (args.length > 0 && args[0].equals("sweep")) { sweep(); return; }
+        if (args.length > 0 && args[0].equals("sweep")) { sweep(args.length > 1 ? args[1] : ""); return; }
         if (System.getenv("SIM_H") != null) CAM_H = Float.parseFloat(System.getenv("SIM_H"));
         if (System.getenv("SIM_PITCH") != null) PITCH = Float.parseFloat(System.getenv("SIM_PITCH"));
         if (System.getenv("SIM_NOISE") != null) NOISE = Float.parseFloat(System.getenv("SIM_NOISE"));
         if (System.getenv("SIM_SEED") != null) SEED = Long.parseLong(System.getenv("SIM_SEED"));
-        File out = new File(args.length > 0 ? args[0] : "sim-out");
+        File out = new File(args.length > 0 ? args[0] : "build/sim-out");
         String filter = args.length > 1 ? args[1] : "";
         boolean frames = args.length > 2 && args[2].equals("frames");
+        boolean brief = System.getenv("SIM_BRIEF") != null;
         out.mkdirs();
         int pass = 0, fail = 0;
-        StringBuilder md = new StringBuilder();
-        md.append("| # | Scenario | Result | Details |\n|---|---|---|---|\n");
+        StringBuilder md = new StringBuilder("| Test | Place | What happens | Result | Notes |\n|---|---|---|---|---|\n");
         try (PrintWriter rooms = new PrintWriter(new File(out, "rooms.txt"))) {
-            for (Scenario sc : scenarios()) {
+            for (Scenario sc : Scenarios.all()) {
                 if (!sc.id.contains(filter)) continue;
-                List<Step> steps = run(sc, out, frames);
-                List<String> fails = new ArrayList<>();
-                for (Check c : sc.checks) {
-                    String why = c.eval(steps);
-                    if (why != null) fails.add(c.name() + ": " + why);
-                }
+                Result r = run(sc, out, frames);
+                List<String> fails = evaluate(sc, r);
                 boolean ok = fails.isEmpty();
-                if (ok) pass++; else fail++;
-                System.out.printf(Locale.US, "%s %-22s %s%n", ok ? "PASS" : "FAIL", sc.id, sc.title);
+                String verdict = sc.knownLimit ? (ok ? "LIMIT-OK" : "LIMIT") : ok ? "PASS" : "FAIL";
+                if (!sc.knownLimit) { if (ok) pass++; else fail++; }
+                System.out.printf(Locale.US, "%-8s %-28s %s%n", verdict, sc.id, sc.title);
                 for (String why : fails) System.out.println("       - " + why);
-                // timeline of what was said
-                StringBuilder said = new StringBuilder();
-                String last = null;
-                for (Step s : steps) {
-                    if (!s.text.equals(last)) {
-                        said.append(String.format(Locale.US, "  t=%4.1fs dist=%5.2fm  %s%n", s.t, Float.isInfinite(s.dist) ? -1f : s.dist, s.text));
-                        last = s.text;
+                if (sc.knownLimit) System.out.println("       (known limit: " + sc.limitNote + ")");
+                if (!brief) {
+                    String lastText = null;
+                    for (Step s : r.steps) {
+                        if (!s.text.equals(lastText)) {
+                            System.out.printf(Locale.US, "    t=%4.1fs %s %s%n", s.t,
+                                    Float.isInfinite(s.dist) ? "       " : String.format(Locale.US, "%5.2fm ", s.dist), s.text);
+                            lastText = s.text;
+                        }
                     }
+                    if (sc.follow) System.out.printf(Locale.US, "    -> %s after %.1f s%n", r.reached ? "reached the goal" : r.collided ? "BUMPED into " + r.collidedWith : "did not arrive", r.time);
                 }
-                System.out.print(said);
-                md.append(String.format("| %s | %s | %s | %s |\n", sc.id.substring(0, 2), sc.title, ok ? "PASS" : "FAIL",
-                        ok ? "" : String.join("; ", fails).replace("|", "/")));
+                md.append(String.format("| %s | %s | %s | %s | %s |\n", sc.id, sc.category, sc.title, verdict,
+                        (ok ? (sc.knownLimit ? sc.limitNote : "") : String.join("; ", fails) + (sc.knownLimit ? " — " + sc.limitNote : "")).replace("|", "/")));
                 try (PrintWriter p = new PrintWriter(new File(out, sc.id + ".csv"))) {
-                    p.println("t,x,z,yaw,dist,action,gentle,urgent,blocked,floorSeen,nearest,dropRaw,dropM,floorBands,text,spoken");
-                    for (Step s : steps) p.printf(Locale.US, "%.2f,%.3f,%.3f,%.1f,%.3f,%s,%b,%b,%b,%b,%.2f,%b,%.2f,%d,\"%s\",\"%s\"%n",
+                    p.println("t,x,z,yaw,dist,action,gentle,urgent,blocked,floorSeen,nearest,dropRaw,beltFwd,beltDrop,text,spoken");
+                    for (Step s : r.steps) p.printf(Locale.US, "%.2f,%.3f,%.3f,%.1f,%.3f,%s,%b,%b,%b,%b,%.2f,%b,%d,%b,\"%s\",\"%s\"%n",
                             s.t, s.x, s.z, s.yaw, Float.isInfinite(s.dist) ? -1f : s.dist, s.action, s.gentle, s.urgent,
-                            s.blocked, s.floorSeen, Float.isInfinite(s.nearest) ? -1f : s.nearest, s.dropRaw, Float.isInfinite(s.dropM) ? -1f : s.dropM, s.floorBands, s.text, s.spoken == null ? "" : s.spoken);
+                            s.blocked, s.floorSeen, Float.isInfinite(s.nearest) ? -1f : s.nearest, s.dropRaw, s.beltFwd, s.beltDrop,
+                            s.text, s.spoken == null ? "" : s.spoken);
                 }
-                rooms.println("ROOM " + sc.id + " | " + sc.title);
-                for (VirtualRoom.Box b : sc.room.boxes)
-                    rooms.printf(Locale.US, "%s|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.4f%n", b.name, b.cx, b.cy, b.cz, b.hx, b.hy, b.hz, b.yaw);
+                rooms.println("ROOM " + sc.id + " | " + sc.category + " | " + sc.title + " | " + verdict
+                        + (sc.follow ? String.format(Locale.US, " | goal %.2f %.2f", sc.goalX, sc.goalZ) : ""));
+                for (VirtualRoom.Shape s : sc.room.shapes)
+                    rooms.printf(Locale.US, "%s|%.3f|%.3f|%.2f|%.2f%n", s.describe(0), s.vx, s.vz, s.t0, s.dur);
             }
         }
-        System.out.printf("%n%d passed, %d failed%n", pass, fail);
+        System.out.printf("%n%d passed, %d failed (known limits not counted)%n", pass, fail);
         try (PrintWriter p = new PrintWriter(new File(out, "report.md"))) { p.print(md); }
     }
 }

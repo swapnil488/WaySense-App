@@ -10,8 +10,8 @@ android {
         applicationId "com.waysense.app"
         minSdk 26
         targetSdk 35
-        versionCode 10
-        versionName "2.7"
+        versionCode 11
+        versionName "2.8"
         ndk {
             // Real phones only (keeps the APK small; ONNX Runtime ships big native libraries)
             abiFilters 'arm64-v8a', 'armeabi-v7a'

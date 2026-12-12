@@ -98,6 +98,34 @@ final class DepthObstacleFinder {
     private static final float WALL_NEAR_M = 0.5f;       // check where the wall is this far ahead
     private static final float BODY_HALF_M = 0.20f;      // half the user's shoulder width
 
+    // Lateral occupancy across lane + side zones, for finding a gap the body fits through.
+    private static final float LAT_BIN_M = 0.05f;
+    private static final int LAT_BINS = (int) Math.round(2 * (NavigationAdvisor.HALF_LANE_M + NavigationAdvisor.SIDE_LANE_M) / LAT_BIN_M);
+    private static final int LAT_BIN_MIN_POINTS = 4;        // fewer = noise
+    private static final float BODY_GAP_M = 0.55f;          // shoulders + a little margin
+    private final int[] latHist = new int[LAT_BINS];
+    private final int[] latFloor = new int[LAT_BINS];
+    // The camera can't see the floor right beside the body, so a gap only counts where floor was
+    // actually seen (virtual-room test N07: the unseen strip next to the user looked "free" and the
+    // app said "go left" into a wall). Look a bit farther than the lane so the sides are in view.
+    private static final float SIDE_LOOK_M = 2.5f;
+    private static final int LAT_FLOOR_MIN_POINTS = 3;
+
+    /**
+     * Width (metres) of the free strip next to the user on one side: from the middle bin outwards,
+     * skip the obstacle that is in the lane, then count free bins up to the next occupied one (or
+     * the edge of what is checked).
+     */
+    private float gapFrom(int start, int dir) {
+        int i = start;
+        int laneEdge = dir < 0 ? (int) (NavigationAdvisor.SIDE_LANE_M / LAT_BIN_M) : LAT_BINS - 1 - (int) (NavigationAdvisor.SIDE_LANE_M / LAT_BIN_M);
+        // skip the obstacle in the lane (only within the lane: a wall beyond it is not "the obstacle")
+        while (i >= 0 && i < LAT_BINS && latHist[i] >= LAT_BIN_MIN_POINTS && (dir < 0 ? i >= laneEdge : i <= laneEdge)) i += dir;
+        int run = 0;
+        while (i >= 0 && i < LAT_BINS && latHist[i] < LAT_BIN_MIN_POINTS && latFloor[i] >= LAT_FLOOR_MIN_POINTS) { run++; i += dir; }
+        return run * LAT_BIN_M;
+    }
+
     private static final byte KIND_OBSTACLE = 1;
     private static final byte KIND_CENTRE = 2;
     private static final byte KIND_DROP = 3;
@@ -170,6 +198,8 @@ final class DepthObstacleFinder {
         float range = NavigationAdvisor.RANGE_M;
         int centre = 0, left = 0, right = 0, laneTotal = 0, leftTotal = 0, rightTotal = 0;
         int nSideL = 0, nSideR = 0;
+        java.util.Arrays.fill(latHist, 0);
+        java.util.Arrays.fill(latFloor, 0);
         float latSum = 0f, latMin = Float.POSITIVE_INFINITY, latMax = Float.NEGATIVE_INFINITY;
         int[] bandFloor = new int[BANDS], bandBelow = new int[BANDS], bandAll = new int[BANDS];
         boolean feedMap = map != null && s.floorMeasured;
@@ -186,6 +216,11 @@ final class DepthObstacleFinder {
                 if (inLane) laneTotal++;
                 else if (inLeft) leftTotal++;
                 else if (inRight) rightTotal++;
+            }
+            if (fwd <= SIDE_LOOK_M && lat >= -half - side && lat < half + side) {
+                int lb = Math.min(LAT_BINS - 1, (int) ((lat + half + side) / LAT_BIN_M));
+                if (h > OBSTACLE_MIN_HEIGHT_M && h < OBSTACLE_MAX_HEIGHT_M) latHist[lb]++;
+                else if (Math.abs(h) <= FLOOR_BAND_M) latFloor[lb]++;
             }
             if (h > OBSTACLE_MIN_HEIGHT_M && h < OBSTACLE_MAX_HEIGHT_M) {
                 kind = KIND_OBSTACLE;
@@ -220,6 +255,8 @@ final class DepthObstacleFinder {
             }
             ptKind[k] = kind;
         }
+
+        if (map != null) map.endFrame();                   // this frame's votes count for the planner now
 
         // ---- wall alongside or at a shallow angle (not blocking) ----
         // Dec 12 tests: walking next to a wall that is straight or slightly angled towards the
@@ -293,23 +330,36 @@ final class DepthObstacleFinder {
             boolean rightBlocked = right >= MIN_BLOCK_POINTS && right >= MIN_BLOCK_SHARE * rightTotal;
             s.wallLike = !s.stepUp && spansLane && leftBlocked && rightBlocked;
         }
-        s.leftFree = !(left >= MIN_BLOCK_POINTS && left >= MIN_BLOCK_SHARE * leftTotal);
-        s.rightFree = !(right >= MIN_BLOCK_POINTS && right >= MIN_BLOCK_SHARE * rightTotal);
+        // Is there a body-wide gap on each side? Virtual-room test N07: a person in the middle of a
+        // 2 m corridor gave "Stop" because each side zone also contained a corridor wall, although
+        // 78 cm was free on both sides. Look for a free strip at least BODY_GAP_M wide instead.
+        // The gap must be the one next to the user: scanning out from the middle, past the obstacle
+        // itself, up to the first thing beyond it. Empty space behind a wall is not a way through
+        // (virtual-room test N04: "go left" towards a wall because nothing was seen beyond it).
+        s.leftFree = gapFrom(LAT_BINS / 2 - 1, -1) >= BODY_GAP_M;
+        s.rightFree = gapFrom(LAT_BINS / 2, 1) >= BODY_GAP_M;
 
         // ---- floor continuity / drop-off: floor first, then the floor gone for 3+ bands ----
-        int floorBands = 0, lastFloorBand = -1, run = 0, dropBand = -1;
+        int floorBands = 0, lastFloorBand = -1, run = 0, dropBand = -1, hidden = 0;
+        boolean unbroken = true;
+        float floorRunTo = 0f;
         for (int b = 0; b < BANDS; b++) {
-            // Right past a stair edge the floor below is hidden by the edge itself: an empty band
-            // after the floor neither breaks nor builds a run of "floor gone".
-            if (bandAll[b] < MIN_BAND_POINTS) { if (lastFloorBand < 0) run = 0; continue; }
+            // Right past an edge the floor below is hidden by the edge itself. Hidden bands after the
+            // floor count towards the drop once points below floor level show up behind them
+            // (virtual-room test R12: looking into an open drain only its far inside wall is seen).
+            if (bandAll[b] < MIN_BAND_POINTS) { if (lastFloorBand < 0) run = 0; else hidden++; unbroken = false; continue; }
             boolean isFloor = bandFloor[b] >= 0.5f * bandAll[b];
-            boolean isBelow = bandBelow[b] >= 0.6f * bandAll[b];
-            if (isFloor) { floorBands++; lastFloorBand = b; run = 0; }
+            if (isFloor && unbroken) floorRunTo = BAND_START_M + (b + 1) * BAND_M; else if (!isFloor) unbroken = false;
+            boolean isBelow = bandBelow[b] >= 0.5f * bandAll[b];
+            if (isFloor) { floorBands++; lastFloorBand = b; run = 0; hidden = 0; }
             else if (isBelow && lastFloorBand >= 0) {
-                if (++run >= DROP_BANDS_IN_ROW && dropBand < 0) dropBand = b - DROP_BANDS_IN_ROW + 1;
-            } else run = 0;
+                run += 1 + hidden;
+                hidden = 0;
+                if (run >= DROP_BANDS_IN_ROW && dropBand < 0) dropBand = Math.max(lastFloorBand + 1, b - run + 1);
+            } else { run = 0; hidden = 0; }
         }
         s.floorBandsSeen = floorBands;
+        s.floorRunToM = floorRunTo;
         if (dropBand >= 0) {
             s.dropOff = true;
             s.dropM = BAND_START_M + dropBand * BAND_M;

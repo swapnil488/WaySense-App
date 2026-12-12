@@ -13,7 +13,8 @@ import java.util.Iterator;
  */
 class NavigationAdvisor {
 
-    public enum Action { CLEAR, GO_LEFT, GO_RIGHT, STOP }
+    /** CAUTION = something ahead but not close yet (more than STOP_M): keep walking carefully. */
+    public enum Action { CLEAR, GO_LEFT, GO_RIGHT, CAUTION, STOP }
 
     private static final String DROP = "drop";
     private static final String STEP = "step";
@@ -21,11 +22,16 @@ class NavigationAdvisor {
     private static final String WALL_SIDE = "wallside"; // wall beside the user closing in: keep away from it
     private static final float BEAR_RANGE_M = 2.2f;  // start bearing away when straight is blocked this close
     private static final float NO_WAY_M = 0.8f;
+    private static final float WAY_MIN_M = 1.2f;
     private static final float BEAR_MAX_DEG = 30f;      // a bear is a small detour only
     private static final float BEAR_MIN_CLEAR_M = 3.0f; // ...onto a properly clear way
 
     public static final float RANGE_M = 1.5f;        // scan the floor this far ahead
     public static final float URGENT_M = 0.6f;
+    // "Stop" only when the thing is this close; farther away it is "Wall ahead." and the user keeps
+    // walking carefully (virtual-room test N07: "Stop" 1.3 m from a wall while getting round a
+    // person left no room to finish the manoeuvre).
+    public static final float STOP_M = 1.0f;
     public static final float HALF_LANE_M = 0.35f;   // walking lane = body width + margin
     public static final float SIDE_LANE_M = 0.70f;  // room needed beside the obstacle to step around it
 
@@ -38,7 +44,8 @@ class NavigationAdvisor {
     private static final float HAZARD_FRACTION = 0.65f; // ...by this share of frames
     private static final long HAZARD_HOLD = 500;        // ...and have been seen for at least this long
     private static final long HAZARD_HOLD_URGENT = 250;
-    private static final long HAZARD_WINDOW_FAST = 350;  // window for urgent hazards and drop-offs
+    private static final long HAZARD_WINDOW_FAST = 350;
+    private static final int TURN_DONE_FRAMES = 3;          // clear frames that end a "go left/right"  // window for urgent hazards and drop-offs
     private static final long CLEAR_WINDOW = 900;      // clear must hold this long...
     private static final float CLEAR_FRACTION = 0.75f;
     private static final long MIN_DWELL = 1200;         // an instruction is kept at least this long
@@ -71,6 +78,7 @@ class NavigationAdvisor {
         final Action action;
         final String cause;
         final boolean urgent;
+        float near = Float.POSITIVE_INFINITY;   // distance to what caused it
 
         Sample(long t, Action action, String cause, boolean urgent) {
             this.t = t;
@@ -121,6 +129,16 @@ class NavigationAdvisor {
     }
 
     private Sample decide(Scene sc, long now) {
+        Sample raw = decideRaw(sc, now);
+        raw.near = sc.dropOff ? sc.dropM : sc.centreBlocked ? sc.nearestM : Float.POSITIVE_INFINITY;
+        if (raw.action == Action.STOP && !raw.urgent && !DROP.equals(raw.cause) && !STEP.equals(raw.cause)
+                && sc.centreBlocked && sc.nearestM >= STOP_M) {
+            return new Sample(now, Action.CAUTION, raw.cause, false);
+        }
+        return raw;
+    }
+
+    private Sample decideRaw(Scene sc, long now) {
         if (sc.dropOff) return new Sample(now, Action.STOP, DROP, sc.dropM < 0.8f);
         // Something remembered right in front but no longer in view (e.g. a chair now below the
         // camera's field of view) still counts as blocking.
@@ -148,7 +166,9 @@ class NavigationAdvisor {
         // The remembered route decides the side: it knows about things out of view and which way
         // the space actually opens up, instead of guessing from this one frame.
         if (sc.hasPlan) {
-            if (sc.planClearM < NO_WAY_M) return new Sample(now, Action.STOP, why, urgent);
+            // a "way" with less than WAY_MIN_M of room is no way (virtual-room test C02: "go right"
+            // into the corridor wall 0.85 m away at a dead end)
+            if (sc.planClearM < WAY_MIN_M) return new Sample(now, Action.STOP, why, urgent);
             if (Math.abs(sc.planDeg) >= 10f) {
                 Action side = sc.planDeg < 0 ? Action.GO_LEFT : Action.GO_RIGHT;
                 // The map counts unseen space as free. If this frame sees the chosen side blocked
@@ -156,7 +176,9 @@ class NavigationAdvisor {
                 // got "go left" into the corridor wall).
                 boolean sideSeenFree = side == Action.GO_LEFT ? sc.leftFree : sc.rightFree;
                 boolean otherSeenFree = side == Action.GO_LEFT ? sc.rightFree : sc.leftFree;
-                if (!sideSeenFree) {
+                // Close up ("Stop. Go left." = a side-step) only a gap seen right now counts: the
+                // remembered floor is for turns, not for stepping sideways into a wall (test N07).
+                if (!sideSeenFree && (urgent || !sc.planSeenFree)) {
                     if (otherSeenFree) side = side == Action.GO_LEFT ? Action.GO_RIGHT : Action.GO_LEFT;
                     else return new Sample(now, Action.STOP, why, urgent);
                 }
@@ -188,6 +210,45 @@ class NavigationAdvisor {
     }
 
     private void smooth(Sample raw, long now) {
+        // A "go left / right" has done its job once the way ahead is clear: drop it after ~300 ms of
+        // clear frames instead of holding it for the full dwell, or a user who obeys keeps turning
+        // (virtual-room test N07: still "go left" 0.7 s after stepping clear, user turned into a wall).
+        if ((stable == Action.GO_LEFT || stable == Action.GO_RIGHT) && !BEAR.equals(stableCause)) {
+            int recent = 0, clear = 0;
+            for (Iterator<Sample> it = samples.descendingIterator(); it.hasNext() && recent < TURN_DONE_FRAMES; ) {
+                Sample sm = it.next();
+                recent++;
+                if (sm.action == Action.CLEAR || sm.action == Action.CAUTION && sm.near >= STOP_M + 0.3f) clear++;
+            }
+            if (recent == TURN_DONE_FRAMES && clear == recent) { setStable(Action.CLEAR, "", false, now); return; }
+        }
+
+        // Something within URGENT_M: decide on the last HAZARD_WINDOW_FAST only and act at once,
+        // whatever was showing before (virtual-room test H01: "Wall. Go left." still on screen
+        // 40 cm from the bed because the older, non-urgent direction kept the vote).
+        int ut = 0, uc = 0;
+        int[] ucounts = new int[Action.values().length];
+        String[] ucause = new String[Action.values().length];
+        for (Iterator<Sample> it = samples.descendingIterator(); it.hasNext(); ) {
+            Sample sm = it.next();
+            if (now - sm.t > HAZARD_WINDOW_FAST) break;
+            ut++;
+            if (sm.urgent && sm.action != Action.CLEAR) {
+                uc++;
+                ucounts[sm.action.ordinal()]++;
+                if (ucause[sm.action.ordinal()] == null) ucause[sm.action.ordinal()] = sm.cause;
+            }
+        }
+        if (ut >= 3 && uc >= HAZARD_FRACTION * ut) {
+            Action ua = null;
+            int ub = 0;
+            for (Action a : Action.values()) if (ucounts[a.ordinal()] > ub) { ub = ucounts[a.ordinal()]; ua = a; }
+            // keep the side already given if it is still among the urgent votes (never over a STOP)
+            if (ua != Action.STOP && (stable == Action.GO_LEFT || stable == Action.GO_RIGHT) && ucounts[stable.ordinal()] > 0) ua = stable;
+            if (!(stable == ua && stableUrgent)) setStable(ua, ucause[ua.ordinal()], true, now);
+            return;
+        }
+
         // Count recent frames per action.
         int total = 0;
         int[] counts = new int[Action.values().length];
@@ -227,15 +288,15 @@ class NavigationAdvisor {
             hazardFirst = Math.min(hazardFirst, firstSeen[a.ordinal()]);
         }
         // (only between left and right: never hold back a STOP)
-        if (best != null && best != Action.STOP && stable != Action.CLEAR && stable != best
-                && counts[stable.ordinal()] > 0) {
+        boolean sides = (best == Action.GO_LEFT || best == Action.GO_RIGHT) && (stable == Action.GO_LEFT || stable == Action.GO_RIGHT);
+        if (best != null && sides && stable != best && counts[stable.ordinal()] > 0) {
             best = stable;                                 // keep the current direction while it is still voted
             bestCount = counts[stable.ordinal()];
         }
 
         Sample latest = best == null ? null : latestOf(best);
         // A drop-off is the worst thing to walk into: confirm it as fast as an urgent hazard.
-        long hold = latest != null && (latest.urgent || DROP.equals(latest.cause)) ? HAZARD_HOLD_URGENT : HAZARD_HOLD;
+        long hold = latest != null && (latest.urgent || DROP.equals(latest.cause) || latest.near < STOP_M) ? HAZARD_HOLD_URGENT : HAZARD_HOLD;
         // A steady instruction is not swapped for a different one too soon, unless the new one is
         // more serious (urgent, or a stop/drop-off replacing a direction).
         boolean dwellOver = now - stableSince >= MIN_DWELL;
@@ -243,7 +304,9 @@ class NavigationAdvisor {
                 || best == Action.STOP && stable != Action.STOP);
         // Drop-offs and things right in front: judged on a shorter window so the warning isn't
         // held back by older clear frames (virtual-room test 08: stairs seen 1.2 m out, warned at 0.8 m).
-        boolean fast = latest != null && (latest.urgent || DROP.equals(latest.cause));
+        // ...and anything within STOP_M (virtual-room test P02: a person walking towards you got
+        // the warning 0.6 m away because the slow window waited for older clear frames)
+        boolean fast = latest != null && (latest.urgent || DROP.equals(latest.cause) || latest.near < STOP_M);
         if (fast) {
             int ft = 0, fh = 0;
             for (Iterator<Sample> it = samples.descendingIterator(); it.hasNext(); ) {
@@ -295,6 +358,8 @@ class NavigationAdvisor {
                 if (BEAR.equals(cause)) return "Bear right.";
                 if (WALL_SIDE.equals(cause)) return "Wall on your left. Keep right.";
                 return urgent ? "Stop. Go right." : c + ". Go right.";
+            case CAUTION:
+                return c + " ahead.";
             case STOP:
                 if (DROP.equals(cause)) return "Stop. Steps down.";
                 if (STEP.equals(cause)) return "Step up.";
