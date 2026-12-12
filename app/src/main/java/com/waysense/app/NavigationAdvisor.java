@@ -38,6 +38,7 @@ class NavigationAdvisor {
     private static final float HAZARD_FRACTION = 0.65f; // ...by this share of frames
     private static final long HAZARD_HOLD = 500;        // ...and have been seen for at least this long
     private static final long HAZARD_HOLD_URGENT = 250;
+    private static final long HAZARD_WINDOW_FAST = 350;  // window for urgent hazards and drop-offs
     private static final long CLEAR_WINDOW = 900;      // clear must hold this long...
     private static final float CLEAR_FRACTION = 0.75f;
     private static final long MIN_DWELL = 1200;         // an instruction is kept at least this long
@@ -150,6 +151,15 @@ class NavigationAdvisor {
             if (sc.planClearM < NO_WAY_M) return new Sample(now, Action.STOP, why, urgent);
             if (Math.abs(sc.planDeg) >= 10f) {
                 Action side = sc.planDeg < 0 ? Action.GO_LEFT : Action.GO_RIGHT;
+                // The map counts unseen space as free. If this frame sees the chosen side blocked
+                // as well, don't send the user into it (virtual-room test 02: dead-end corridor
+                // got "go left" into the corridor wall).
+                boolean sideSeenFree = side == Action.GO_LEFT ? sc.leftFree : sc.rightFree;
+                boolean otherSeenFree = side == Action.GO_LEFT ? sc.rightFree : sc.leftFree;
+                if (!sideSeenFree) {
+                    if (otherSeenFree) side = side == Action.GO_LEFT ? Action.GO_RIGHT : Action.GO_LEFT;
+                    else return new Sample(now, Action.STOP, why, urgent);
+                }
                 // Stick to the side already given while it is still open (Dec 12 test: "go right"
                 // then "go left" 1.5 s later for the same desk).
                 if (preferredSide != null && side != preferredSide
@@ -206,15 +216,47 @@ class NavigationAdvisor {
             }
         }
 
+        // Hazard vs clear is decided on all hazard frames together: when the frames disagree on
+        // the direction (left / right / stop), no single one reached the share and the warning came
+        // ~1 s late (virtual-room test 02: wall seen at 1.5 m, warned at 0.8 m).
+        int hazardCount = 0;
+        long hazardFirst = Long.MAX_VALUE;
+        for (Action a : Action.values()) {
+            if (a == Action.CLEAR || counts[a.ordinal()] == 0) continue;
+            hazardCount += counts[a.ordinal()];
+            hazardFirst = Math.min(hazardFirst, firstSeen[a.ordinal()]);
+        }
+        // (only between left and right: never hold back a STOP)
+        if (best != null && best != Action.STOP && stable != Action.CLEAR && stable != best
+                && counts[stable.ordinal()] > 0) {
+            best = stable;                                 // keep the current direction while it is still voted
+            bestCount = counts[stable.ordinal()];
+        }
+
         Sample latest = best == null ? null : latestOf(best);
-        long hold = latest != null && latest.urgent ? HAZARD_HOLD_URGENT : HAZARD_HOLD;
+        // A drop-off is the worst thing to walk into: confirm it as fast as an urgent hazard.
+        long hold = latest != null && (latest.urgent || DROP.equals(latest.cause)) ? HAZARD_HOLD_URGENT : HAZARD_HOLD;
         // A steady instruction is not swapped for a different one too soon, unless the new one is
         // more serious (urgent, or a stop/drop-off replacing a direction).
         boolean dwellOver = now - stableSince >= MIN_DWELL;
         boolean escalation = latest != null && (latest.urgent && !stableUrgent
                 || best == Action.STOP && stable != Action.STOP);
-        if (best != null && total >= 3 && bestCount >= HAZARD_FRACTION * total
-                && now - firstSeen[best.ordinal()] >= hold
+        // Drop-offs and things right in front: judged on a shorter window so the warning isn't
+        // held back by older clear frames (virtual-room test 08: stairs seen 1.2 m out, warned at 0.8 m).
+        boolean fast = latest != null && (latest.urgent || DROP.equals(latest.cause));
+        if (fast) {
+            int ft = 0, fh = 0;
+            for (Iterator<Sample> it = samples.descendingIterator(); it.hasNext(); ) {
+                Sample sm = it.next();
+                if (now - sm.t > HAZARD_WINDOW_FAST) break;
+                ft++;
+                if (sm.action != Action.CLEAR) fh++;
+            }
+            total = ft;
+            hazardCount = fh;
+        }
+        if (best != null && total >= 3 && hazardCount >= HAZARD_FRACTION * total
+                && now - hazardFirst >= hold
                 && (best == stable || stable == Action.CLEAR || dwellOver || escalation)) {
             setStable(best, latest.cause, latest.urgent, now);
         } else if (stable != Action.CLEAR && dwellOver && clearTotal >= 5

@@ -31,7 +31,9 @@ final class DepthObstacleFinder {
     private static final float OBSTACLE_MIN_HEIGHT_M = 0.15f; // below this = floor texture / noise
     private static final float OBSTACLE_MAX_HEIGHT_M = 2.0f;  // above head height doesn't matter
     private static final float FLOOR_BAND_M = 0.08f;
-    private static final float BELOW_M = 0.20f;               // this far under the floor = floor gone
+    // This far under the floor = floor gone. Was 0.20 m, which missed a single 17 cm step down
+    // entirely and found stairs only 0.5 m before the edge (virtual-room test 08).
+    private static final float BELOW_M = 0.12f;
     private static final float STEP_MAX_HEIGHT_M = 0.35f;
 
     private static final int MIN_BLOCK_POINTS = 25;
@@ -42,7 +44,7 @@ final class DepthObstacleFinder {
     private static final float BAND_M = 0.1f;
     private static final int BANDS = 12;                      // 0.3 .. 1.5 m
     private static final int MIN_BAND_POINTS = 6;
-    private static final int DROP_BANDS_IN_ROW = 3;
+    private static final int DROP_BANDS_IN_ROW = 2;
 
     // Floor height histogram (height relative to the camera), 2 cm bins from -2.0 to -0.5 m
     private static final float HIST_LO = -2.0f, HIST_BIN = 0.02f;
@@ -63,6 +65,15 @@ final class DepthObstacleFinder {
 
     void setMap(OccupancyMap map) { this.map = map; }
 
+    /** Floor height below the camera from earlier walks (negative), or NaN. Helps the first lock. */
+    private float floorPrior = Float.NaN;
+    private static final float PRIOR_TOLERANCE_M = 0.15f;
+
+    void setFloorPrior(float rel) { floorPrior = rel; }
+
+    /** The locked floor height relative to the camera, or NaN if not locked yet. */
+    float lockedFloor() { return floorLocked; }
+
     void resetFloor() {
         floorLocked = Float.NaN; lockCandidate = Float.NaN; lockFrames = 0; lowerSince = 0;
         floorRelSmoothed = Float.NaN;
@@ -75,6 +86,9 @@ final class DepthObstacleFinder {
     private int ptCount;
     private float[] centreFwd = new float[0], centreH = new float[0], centreLat = new float[0];
     private float[] tmpSort = new float[0];
+    private float[] wallFwd = new float[0], wallLat = new float[0];   // line fit: lane + one side
+    private float[] sideFwdL = new float[0], sideLatL = new float[0], sideFwdR = new float[0], sideLatR = new float[0];
+    private static final float WALL_SIDE_BAND_M = 0.35f;  // side points this far past the lane help the fit
 
     // A wall running alongside the user (test video Dec 12): it grazes one edge of the lane along a
     // long stretch, as a straight line. That is not "something in the way".
@@ -97,6 +111,8 @@ final class DepthObstacleFinder {
             ptU = new float[n]; ptV = new float[n]; ptFwd = new float[n]; ptLat = new float[n]; ptRel = new float[n];
             ptX = new float[n]; ptY = new float[n]; ptKind = new byte[n];
             centreFwd = new float[n]; centreH = new float[n]; centreLat = new float[n]; tmpSort = new float[n];
+            wallFwd = new float[n]; wallLat = new float[n];
+            sideFwdL = new float[n]; sideLatL = new float[n]; sideFwdR = new float[n]; sideLatR = new float[n];
         }
         ptCount = 0;
 
@@ -137,7 +153,8 @@ final class DepthObstacleFinder {
                 int k = ptCount++;
                 ptU[k] = tu; ptV[k] = tv; ptFwd[k] = fwd; ptLat[k] = lat; ptRel[k] = rel;
                 if (fwd <= 2.5f && Math.abs(lat) <= 1.0f && rel >= HIST_LO && rel < HIST_LO + HIST_N * HIST_BIN) {
-                    hist[(int) ((rel - HIST_LO) / HIST_BIN)]++;
+                    // clamp: float rounding can give HIST_N at the top edge (crashed in the simulator)
+                    hist[Math.min(HIST_N - 1, (int) ((rel - HIST_LO) / HIST_BIN))]++;
                     histTotal++;
                 }
             }
@@ -152,10 +169,11 @@ final class DepthObstacleFinder {
         float side = NavigationAdvisor.SIDE_LANE_M;
         float range = NavigationAdvisor.RANGE_M;
         int centre = 0, left = 0, right = 0, laneTotal = 0, leftTotal = 0, rightTotal = 0;
+        int nSideL = 0, nSideR = 0;
         float latSum = 0f, latMin = Float.POSITIVE_INFINITY, latMax = Float.NEGATIVE_INFINITY;
         int[] bandFloor = new int[BANDS], bandBelow = new int[BANDS], bandAll = new int[BANDS];
         boolean feedMap = map != null && s.floorMeasured;
-        if (map != null) map.beginFrame(camX, camZ, System.currentTimeMillis());
+        if (map != null) map.beginFrame(camX, camZ, Clock.now());
 
         for (int k = 0; k < ptCount; k++) {
             float fwd = ptFwd[k], lat = ptLat[k];
@@ -182,8 +200,10 @@ final class DepthObstacleFinder {
                         if (lat > latMax) latMax = lat;
                     } else if (inLeft) {
                         left++;
+                        if (lat >= -half - WALL_SIDE_BAND_M) { sideFwdL[nSideL] = fwd; sideLatL[nSideL++] = lat; }
                     } else if (inRight) {
                         right++;
+                        if (lat <= half + WALL_SIDE_BAND_M) { sideFwdR[nSideR] = fwd; sideLatR[nSideR++] = lat; }
                     }
                 }
             }
@@ -206,26 +226,35 @@ final class DepthObstacleFinder {
         // user gave "Stop" / "Obstacle, go left". Such a wall is a straight line in top view,
         // roughly along the walking direction. Fit lateral = a + b * forward to the lane points.
         if (centre >= MIN_BLOCK_POINTS) {
+            // The wall usually carries on beside the lane: fit the line through the lane points
+            // plus the side points on the same side, so a wall that only just touches the lane
+            // edge still shows its full length.
+            float ml0 = latSum / centre;
+            int wallSide = ml0 > 0 ? 1 : -1;
+            int nw = 0;
+            for (int i = 0; i < centre; i++) { wallFwd[nw] = centreFwd[i]; wallLat[nw++] = centreLat[i]; }
+            int ns = wallSide > 0 ? nSideR : nSideL;
+            float[] sf0 = wallSide > 0 ? sideFwdR : sideFwdL, sl0 = wallSide > 0 ? sideLatR : sideLatL;
+            for (int i = 0; i < ns; i++) { wallFwd[nw] = sf0[i]; wallLat[nw++] = sl0[i]; }
             double sf = 0, sl = 0, sff = 0, sfl = 0;
-            for (int i = 0; i < centre; i++) {
-                sf += centreFwd[i]; sl += centreLat[i];
-                sff += centreFwd[i] * centreFwd[i]; sfl += centreFwd[i] * centreLat[i];
+            for (int i = 0; i < nw; i++) {
+                sf += wallFwd[i]; sl += wallLat[i];
+                sff += wallFwd[i] * wallFwd[i]; sfl += wallFwd[i] * wallLat[i];
             }
-            double mf = sf / centre, ml = sl / centre;
-            double varF = sff / centre - mf * mf;
-            System.arraycopy(centreFwd, 0, tmpSort, 0, centre);
-            Arrays.sort(tmpSort, 0, centre);
-            float span = tmpSort[(int) (centre * 0.9f)] - tmpSort[centre / 10];
+            double mf = sf / nw, ml = sl / nw;
+            double varF = sff / nw - mf * mf;
+            System.arraycopy(wallFwd, 0, tmpSort, 0, nw);
+            Arrays.sort(tmpSort, 0, nw);
+            float span = tmpSort[(int) (nw * 0.9f)] - tmpSort[nw / 10];
             if (varF > 1e-4 && span > WALL_MIN_SPAN_M) {
-                double b = (sfl / centre - mf * ml) / varF;
+                double b = (sfl / nw - mf * ml) / varF;
                 double a = ml - b * mf;
                 double res = 0;
-                for (int i = 0; i < centre; i++) {
-                    double e = centreLat[i] - (a + b * centreFwd[i]);
+                for (int i = 0; i < nw; i++) {
+                    double e = wallLat[i] - (a + b * wallFwd[i]);
                     res += e * e;
                 }
-                res = Math.sqrt(res / centre);
-                int wallSide = ml > 0 ? 1 : -1;
+                res = Math.sqrt(res / nw);
                 double latNear = a + b * WALL_NEAR_M;          // where the wall is just ahead of the user
                 boolean shallow = Math.abs(b) < WALL_MAX_SLOPE;  // within ~25 degrees of the walking direction
                 boolean clearOfBody = wallSide * latNear > BODY_HALF_M;
@@ -270,7 +299,9 @@ final class DepthObstacleFinder {
         // ---- floor continuity / drop-off: floor first, then the floor gone for 3+ bands ----
         int floorBands = 0, lastFloorBand = -1, run = 0, dropBand = -1;
         for (int b = 0; b < BANDS; b++) {
-            if (bandAll[b] < MIN_BAND_POINTS) { run = 0; continue; }
+            // Right past a stair edge the floor below is hidden by the edge itself: an empty band
+            // after the floor neither breaks nor builds a run of "floor gone".
+            if (bandAll[b] < MIN_BAND_POINTS) { if (lastFloorBand < 0) run = 0; continue; }
             boolean isFloor = bandFloor[b] >= 0.5f * bandAll[b];
             boolean isBelow = bandBelow[b] >= 0.6f * bandAll[b];
             if (isFloor) { floorBands++; lastFloorBand = b; run = 0; }
@@ -330,7 +361,7 @@ final class DepthObstacleFinder {
         // the camera (it moves with the user, even on stairs). Once found, the floor is locked
         // and only fine-tuned. Dec 12 test: walking up to the bed, the mattress filled the view,
         // became "the most common height", was taken for the floor and the bed was never flagged.
-        long now = System.currentTimeMillis();
+        long now = Clock.now();
         int modeStart = bestSlice(0, HIST_N);
         int modeCount = sliceCount(modeStart);
         float mode = modeStart < 0 || modeCount < 40 || modeCount < 0.15f * histTotal
@@ -338,12 +369,39 @@ final class DepthObstacleFinder {
 
         float measured = Float.NaN;
         if (Float.isNaN(floorLocked)) {
-            // First lock: must be well below the camera (not a table or bed top) and steady.
-            if (!Float.isNaN(mode) && mode <= -MIN_CAMERA_HEIGHT_M) {
-                if (!Float.isNaN(lockCandidate) && Math.abs(mode - lockCandidate) < 0.06f) lockFrames++;
-                else { lockCandidate = mode; lockFrames = 1; }
-                measured = mode;
-                if (lockFrames >= LOCK_FRAMES) floorLocked = mode;
+            // First lock: the floor is the LOWEST real surface in view, not the most common one
+            // (a tall user facing a low bed sees more mattress than floor: virtual-room sweep).
+            // It must also be well below the camera and steady for a few frames.
+            int lowStart = -1;
+            // "real" = a good share of what the most common surface has, so the noisy low tail of
+            // a far, shiny floor doesn't count
+            int need = Math.max(25, Math.max((int) (0.05f * histTotal), (int) (0.35f * modeCount)));
+            for (int i = 0; i + 2 < HIST_N; i++) {
+                if (sliceCount(i) >= need) {
+                    // take the best slice in this neighbourhood, not its lower edge
+                    int b = bestSlice(i, Math.min(HIST_N, i + 5));
+                    lowStart = b;
+                    break;
+                }
+            }
+            float lowest = lowStart < 0 ? Float.NaN : sliceHeight(lowStart);
+            // With a remembered camera height, only a surface near it can be the floor; if none is
+            // in view (standing right at the bed), start from the remembered height.
+            if (!Float.isNaN(floorPrior)) {
+                int lo = Math.max(0, (int) ((floorPrior - PRIOR_TOLERANCE_M - HIST_LO) / HIST_BIN));
+                int hi = Math.min(HIST_N, (int) ((floorPrior + PRIOR_TOLERANCE_M - HIST_LO) / HIST_BIN) + 1);
+                int near = bestSlice(lo, hi);
+                lowest = near >= 0 && sliceCount(near) >= 20 ? sliceHeight(near) : Float.NaN;
+                if (Float.isNaN(lowest)) {
+                    floorRelSmoothed = floorPrior;
+                    return floorPrior;
+                }
+            }
+            if (!Float.isNaN(lowest) && lowest <= -MIN_CAMERA_HEIGHT_M && lowest >= -MAX_CAMERA_HEIGHT_M) {
+                if (!Float.isNaN(lockCandidate) && Math.abs(lowest - lockCandidate) < 0.06f) lockFrames++;
+                else { lockCandidate = lowest; lockFrames = 1; }
+                measured = lowest;
+                if (lockFrames >= LOCK_FRAMES) floorLocked = lowest;
             }
         } else {
             // Locked: only look for the floor near where it was.

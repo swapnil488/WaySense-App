@@ -11,7 +11,10 @@ package com.waysense.app;
 final class PathPlanner {
 
     static final float LOOK_M = 4.0f;
-    private static final float HALF_WIDTH_M = 0.3f;
+    // Half the corridor the body needs. 0.3 m plus 10 cm map cells made a wall 45 cm to the side
+    // look like it was in the way (virtual-room test 03).
+    private static final float HALF_WIDTH_M = 0.25f;
+    private static final float SIDE_HINT_M = 0.15f;   // tie-break towards the side away from the obstacle
     private static final float START_M = 0.3f;              // ignore the user's own body
     private static final float STEP_M = 0.1f;
     private static final int MAX_DEG = 70, STEP_DEG = 10;
@@ -36,10 +39,19 @@ final class PathPlanner {
     private float routeWorldX = Float.NaN, routeWorldZ;   // same route as a world direction
 
     Plan plan(OccupancyMap map, float camX, float camZ, float fwdX, float fwdZ) {
+        return plan(map, camX, camZ, fwdX, fwdZ, 0);
+    }
+
+    /** @param sideHint +1 = obstacle is on the left so prefer right, -1 = prefer left, 0 = none */
+    Plan plan(OccupancyMap map, float camX, float camZ, float fwdX, float fwdZ, int sideHint) {
         int n = 2 * MAX_DEG / STEP_DEG + 1;
         float[] clear = new float[n];
+        blockOffset = 0f;
         for (int k = 0; k < n; k++) clear[k] = clearAlong(map, camX, camZ, fwdX, fwdZ, -MAX_DEG + k * STEP_DEG);
         float straight = clear[MAX_DEG / STEP_DEG];
+        // No hint from this frame (e.g. an early "bear"): go round on the side away from where
+        // the straight way is blocked in the map.
+        if (sideHint == 0 && straight < LOOK_M && Math.abs(blockOffset) > 0.05f) sideHint = blockOffset < 0 ? 1 : -1;
 
         // Where does the previous route point now that the user may have turned?
         float keepDeg = routeDeg;
@@ -55,6 +67,9 @@ final class PathPlanner {
         for (int k = 0; k < n; k++) {
             float deg = -MAX_DEG + k * STEP_DEG;
             float s = clear[k] - STRAIGHT_BONUS_PER_DEG * Math.abs(deg);
+            // equal ways: go round the obstacle on its open side (virtual-room test 07: a chair
+            // left of centre got "go left" because the left was simply checked first)
+            if (sideHint != 0 && deg != 0 && Math.signum(deg) == sideHint) s += SIDE_HINT_M;
             if (s > bestScore) { bestScore = s; best = k; }
         }
         float bestDeg = -MAX_DEG + best * STEP_DEG;
@@ -83,6 +98,18 @@ final class PathPlanner {
         routeWorldX = Float.NaN;
     }
 
+    private static float blockOffset;   // across-offset of what blocks the straight way (+ = right)
+
+    private static float averageBlockedOffset(OccupancyMap map, float camX, float camZ, float dx, float dz,
+                                              float px, float pz, float s) {
+        float sum = 0f; int n = 0;
+        for (float o = -HALF_WIDTH_M; o <= HALF_WIDTH_M + 1e-3f; o += 0.05f) {
+            float wx = camX + s * dx + o * px, wz = camZ + s * dz + o * pz;
+            if (map.at(wx, wz) > OccupancyMap.BLOCKED) { sum += o; n++; }
+        }
+        return n == 0 ? 0f : sum / n;
+    }
+
     private static float clearAlong(OccupancyMap map, float camX, float camZ, float fwdX, float fwdZ, float deg) {
         double r = Math.toRadians(deg);
         float rightX = -fwdZ, rightZ = fwdX;
@@ -90,9 +117,12 @@ final class PathPlanner {
         float dz = (float) (fwdZ * Math.cos(r) + rightZ * Math.sin(r));
         float px = -dz, pz = dx;                                   // across the corridor
         for (float s = START_M; s <= LOOK_M; s += STEP_M) {
-            for (float o = -HALF_WIDTH_M; o <= HALF_WIDTH_M + 1e-3f; o += 0.15f) {
+            for (float o = -HALF_WIDTH_M; o <= HALF_WIDTH_M + 1e-3f; o += 0.125f) {
                 float wx = camX + s * dx + o * px, wz = camZ + s * dz + o * pz;
-                if (map.at(wx, wz) > OccupancyMap.BLOCKED) return s;
+                if (map.at(wx, wz) > OccupancyMap.BLOCKED) {
+                    if (deg == 0f) blockOffset = averageBlockedOffset(map, camX, camZ, dx, dz, px, pz, s);
+                    return s;
+                }
             }
         }
         return LOOK_M;

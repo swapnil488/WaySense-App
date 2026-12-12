@@ -365,6 +365,7 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
             Scene scene;
             if (fd.hasDepth) {
                 scene = depthFinder.process(fd);
+                rememberFloor(depthFinder.lockedFloor());
                 depthFinder.label(scene, detections);
             } else {
                 scene = boxEstimator.process(detections, fallbackGeometry(fd));
@@ -375,7 +376,8 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
             // Recall: choose the way from the remembered floor map, not just this frame.
             float[] snap = null;
             if (scene.hasPose && floorMap.isReady()) {
-                PathPlanner.Plan plan = planner.plan(floorMap, scene.camX, scene.camZ, scene.fwdX, scene.fwdZ);
+                PathPlanner.Plan plan = planner.plan(floorMap, scene.camX, scene.camZ, scene.fwdX, scene.fwdZ,
+                        scene.centreBlocked ? (scene.nearestLateralM > 0 ? -1 : 1) : 0);
                 scene.hasPlan = true;
                 scene.planDeg = plan.deg;
                 scene.planClearM = plan.clearM;
@@ -492,7 +494,11 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
 
     private void setGuiding(boolean on) {
         guiding = on;
-        if (on) depthFinder.resetFloor();          // find the floor afresh (phone may have been re-mounted)
+        if (on) {
+            depthFinder.resetFloor();              // find the floor afresh (phone may have been re-mounted)
+            float prior = getSharedPreferences(PREFS, MODE_PRIVATE).getFloat(PREF_FLOOR, Float.NaN);
+            depthFinder.setFloorPrior(prior);      // ...but near the height it was on earlier walks
+        }
         guideButton.setText(on ? R.string.pause_guiding : R.string.start_guiding);
         guideButton.setBackgroundResource(on ? R.drawable.bg_button_dark : R.drawable.bg_button_primary);
         main.removeCallbacks(heartbeat);
@@ -661,5 +667,22 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         });
         analysisExecutor.shutdown();
         super.onDestroy();
+    }
+
+    private static final String PREFS = "waysense";
+    private static final String PREF_FLOOR = "floor_below_camera";
+    private float savedFloor = Float.NaN;
+    private long savedFloorAt = 0;
+
+    /** Remember how far below the phone the floor is, for the next start (every 10 s at most). */
+    private void rememberFloor(float rel) {
+        if (Float.isNaN(rel)) return;
+        long now = System.currentTimeMillis();
+        if (now - savedFloorAt < 10_000 && !Float.isNaN(savedFloor)) return;
+        if (Float.isNaN(savedFloor) || Math.abs(rel - savedFloor) > 0.02f) {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putFloat(PREF_FLOOR, rel).apply();
+            savedFloor = rel;
+        }
+        savedFloorAt = now;
     }
 }
