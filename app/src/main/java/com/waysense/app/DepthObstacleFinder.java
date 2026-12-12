@@ -211,15 +211,15 @@ final class DepthObstacleFinder {
                     res += e * e;
                 }
                 res = Math.sqrt(res / centre);
-                int side = ml > 0 ? 1 : -1;
+                int wallSide = ml > 0 ? 1 : -1;
                 double latNear = a + b * WALL_NEAR_M;          // where the wall is just ahead of the user
                 boolean shallow = Math.abs(b) < WALL_MAX_SLOPE;  // within ~25 degrees of the walking direction
-                boolean clearOfBody = side * latNear > BODY_HALF_M;
+                boolean clearOfBody = wallSide * latNear > BODY_HALF_M;
                 if (res < WALL_LINE_STD_M && shallow && clearOfBody) {
-                    s.wallAlongside = side;
+                    s.wallAlongside = wallSide;
                     // Converging: by the end of the lane the wall reaches the body's path.
                     double latFar = a + b * NavigationAdvisor.RANGE_M;
-                    s.wallConverging = side * latFar < BODY_HALF_M;
+                    s.wallConverging = wallSide * latFar < BODY_HALF_M;
                     for (int k = 0; k < ptCount; k++) if (ptKind[k] == KIND_CENTRE) ptKind[k] = KIND_OBSTACLE;
                     centre = 0;                                // not blocking the lane
                 }
