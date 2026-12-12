@@ -49,10 +49,24 @@ final class DepthObstacleFinder {
     private static final int HIST_N = 75;
     private final int[] hist = new int[HIST_N];
     private float floorRelSmoothed = Float.NaN;               // floor height relative to camera
+    private float floorLocked = Float.NaN;                    // locked floor height (chest mount)
+    private float lockCandidate = Float.NaN;
+    private int lockFrames = 0;
+    private long lowerSince = 0;
+    private static final float MIN_CAMERA_HEIGHT_M = 0.90f;   // chest-mounted phone is at least this high
+    private static final float MAX_CAMERA_HEIGHT_M = 1.70f;
+    private static final float FLOOR_TRACK_M = 0.10f;         // locked floor may drift this much
+    private static final int LOCK_FRAMES = 5;
+    private static final long RELOCK_MS = 2000;
     private OccupancyMap map;                                 // optional: remembers what was seen
     private static final float MAP_RANGE_M = 4.0f;
 
     void setMap(OccupancyMap map) { this.map = map; }
+
+    void resetFloor() {
+        floorLocked = Float.NaN; lockCandidate = Float.NaN; lockFrames = 0; lowerSince = 0;
+        floorRelSmoothed = Float.NaN;
+    }
 
     // Per-pixel results of the last frame (reused)
     private float[] ptU = new float[0], ptV = new float[0], ptFwd = new float[0], ptLat = new float[0], ptRel = new float[0];
@@ -312,17 +326,48 @@ final class DepthObstacleFinder {
      * ARCore's plane is used only if it agrees, or if depth can't tell.
      */
     private float estimateFloor(int histTotal, float planeRel) {
-        int bestStart = -1, best = 0;
-        for (int i = 0; i + 2 < HIST_N; i++) {
-            int c = hist[i] + hist[i + 1] + hist[i + 2];
-            if (c > best) { best = c; bestStart = i; }
-        }
+        // The phone is strapped to the chest, so the floor sits at a nearly fixed height below
+        // the camera (it moves with the user, even on stairs). Once found, the floor is locked
+        // and only fine-tuned. Dec 12 test: walking up to the bed, the mattress filled the view,
+        // became "the most common height", was taken for the floor and the bed was never flagged.
+        long now = System.currentTimeMillis();
+        int modeStart = bestSlice(0, HIST_N);
+        int modeCount = sliceCount(modeStart);
+        float mode = modeStart < 0 || modeCount < 40 || modeCount < 0.15f * histTotal
+                ? Float.NaN : sliceHeight(modeStart);
+
         float measured = Float.NaN;
-        if (best >= 40 && best >= 0.15f * histTotal) {
-            float sum = 0f;
-            for (int i = bestStart; i < bestStart + 3; i++) sum += hist[i] * (HIST_LO + (i + 0.5f) * HIST_BIN);
-            measured = sum / best;
+        if (Float.isNaN(floorLocked)) {
+            // First lock: must be well below the camera (not a table or bed top) and steady.
+            if (!Float.isNaN(mode) && mode <= -MIN_CAMERA_HEIGHT_M) {
+                if (!Float.isNaN(lockCandidate) && Math.abs(mode - lockCandidate) < 0.06f) lockFrames++;
+                else { lockCandidate = mode; lockFrames = 1; }
+                measured = mode;
+                if (lockFrames >= LOCK_FRAMES) floorLocked = mode;
+            }
+        } else {
+            // Locked: only look for the floor near where it was.
+            int lo = Math.max(0, (int) ((floorLocked - FLOOR_TRACK_M - HIST_LO) / HIST_BIN));
+            int hi = Math.min(HIST_N, (int) ((floorLocked + FLOOR_TRACK_M - HIST_LO) / HIST_BIN) + 1);
+            int near = bestSlice(lo, hi);
+            if (near >= 0 && sliceCount(near) >= 20) {
+                measured = sliceHeight(near);
+                floorLocked = 0.9f * floorLocked + 0.1f * measured;
+            }
+            // If a clearly LOWER floor keeps showing up, the lock was wrong (started on a table).
+            if (!Float.isNaN(mode) && mode < floorLocked - 0.12f && mode >= -MAX_CAMERA_HEIGHT_M) {
+                if (lowerSince == 0) lowerSince = now;
+                else if (now - lowerSince > RELOCK_MS) { floorLocked = mode; measured = mode; lowerSince = 0; }
+            } else {
+                lowerSince = 0;
+            }
+            if (Float.isNaN(measured)) {
+                // Floor not in view (e.g. right up against the bed): keep the locked height.
+                floorRelSmoothed = floorLocked;
+                return floorLocked;
+            }
         }
+
         float f;
         if (!Float.isNaN(measured)) {
             f = !Float.isNaN(planeRel) && Math.abs(planeRel - measured) < 0.06f ? (measured + planeRel) / 2f : measured;
@@ -335,6 +380,26 @@ final class DepthObstacleFinder {
             floorRelSmoothed = Float.isNaN(floorRelSmoothed) ? f : 0.7f * floorRelSmoothed + 0.3f * f;
         }
         return floorRelSmoothed;
+    }
+
+    private int bestSlice(int lo, int hi) {
+        int bestStart = -1, best = 0;
+        for (int i = lo; i + 2 < hi; i++) {
+            int c = hist[i] + hist[i + 1] + hist[i + 2];
+            if (c > best) { best = c; bestStart = i; }
+        }
+        return bestStart;
+    }
+
+    private int sliceCount(int start) {
+        return start < 0 ? 0 : hist[start] + hist[start + 1] + hist[start + 2];
+    }
+
+    private float sliceHeight(int start) {
+        float sum = 0f;
+        int n = 0;
+        for (int i = start; i < start + 3; i++) { sum += hist[i] * (HIST_LO + (i + 0.5f) * HIST_BIN); n += hist[i]; }
+        return n == 0 ? Float.NaN : sum / n;
     }
 
     /**

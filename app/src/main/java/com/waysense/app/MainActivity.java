@@ -492,6 +492,7 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
 
     private void setGuiding(boolean on) {
         guiding = on;
+        if (on) depthFinder.resetFloor();          // find the floor afresh (phone may have been re-mounted)
         guideButton.setText(on ? R.string.pause_guiding : R.string.start_guiding);
         guideButton.setBackgroundResource(on ? R.drawable.bg_button_dark : R.drawable.bg_button_primary);
         main.removeCallbacks(heartbeat);
