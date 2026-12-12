@@ -35,6 +35,8 @@ final class Scene {
 
     /** A wall runs along one edge of the lane: -1 on the left, +1 on the right, 0 none. */
     public int wallAlongside;
+    /** That wall closes in on the user's path within the scanned range. */
+    public boolean wallConverging;
 
     public boolean dropOff;
     public float dropM = Float.POSITIVE_INFINITY;

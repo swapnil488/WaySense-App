@@ -64,9 +64,11 @@ final class DepthObstacleFinder {
 
     // A wall running alongside the user (test video Dec 12): it grazes one edge of the lane along a
     // long stretch, as a straight line. That is not "something in the way".
-    private static final float EDGE_LAT_M = 0.18f;       // points this far off-centre are at the lane edge
-    private static final float WALL_LINE_STD_M = 0.07f;  // ...and lie on a line this straight
+    private static final float WALL_LINE_STD_M = 0.07f;  // points lie on a line this straight (top view)
     private static final float WALL_MIN_SPAN_M = 0.6f;   // ...over at least this much distance ahead
+    private static final float WALL_MAX_SLOPE = 0.47f;   // tan(25 deg): roughly along the walking direction
+    private static final float WALL_NEAR_M = 0.5f;       // check where the wall is this far ahead
+    private static final float BODY_HALF_M = 0.20f;      // half the user's shoulder width
 
     private static final byte KIND_OBSTACLE = 1;
     private static final byte KIND_CENTRE = 2;
@@ -185,27 +187,42 @@ final class DepthObstacleFinder {
             ptKind[k] = kind;
         }
 
-        // ---- wall alongside (not blocking) ----
+        // ---- wall alongside or at a shallow angle (not blocking) ----
+        // Dec 12 tests: walking next to a wall that is straight or slightly angled towards the
+        // user gave "Stop" / "Obstacle, go left". Such a wall is a straight line in top view,
+        // roughly along the walking direction. Fit lateral = a + b * forward to the lane points.
         if (centre >= MIN_BLOCK_POINTS) {
-            int edgeL = 0, edgeR = 0;
-            float latMean = 0f;
+            double sf = 0, sl = 0, sff = 0, sfl = 0;
             for (int i = 0; i < centre; i++) {
-                if (centreLat[i] <= -EDGE_LAT_M) edgeL++;
-                else if (centreLat[i] >= EDGE_LAT_M) edgeR++;
-                latMean += centreLat[i];
+                sf += centreFwd[i]; sl += centreLat[i];
+                sff += centreFwd[i] * centreFwd[i]; sfl += centreFwd[i] * centreLat[i];
             }
-            latMean /= centre;
-            float var = 0f;
-            for (int i = 0; i < centre; i++) var += (centreLat[i] - latMean) * (centreLat[i] - latMean);
-            float std = (float) Math.sqrt(var / centre);
+            double mf = sf / centre, ml = sl / centre;
+            double varF = sff / centre - mf * mf;
             System.arraycopy(centreFwd, 0, tmpSort, 0, centre);
             Arrays.sort(tmpSort, 0, centre);
             float span = tmpSort[(int) (centre * 0.9f)] - tmpSort[centre / 10];
-            boolean oneEdge = edgeL >= 0.9f * centre || edgeR >= 0.9f * centre;
-            if (oneEdge && std < WALL_LINE_STD_M && span > WALL_MIN_SPAN_M) {
-                s.wallAlongside = edgeL > edgeR ? -1 : 1;
-                for (int k = 0; k < ptCount; k++) if (ptKind[k] == KIND_CENTRE) ptKind[k] = KIND_OBSTACLE;
-                centre = 0;                                    // don't treat it as blocking the lane
+            if (varF > 1e-4 && span > WALL_MIN_SPAN_M) {
+                double b = (sfl / centre - mf * ml) / varF;
+                double a = ml - b * mf;
+                double res = 0;
+                for (int i = 0; i < centre; i++) {
+                    double e = centreLat[i] - (a + b * centreFwd[i]);
+                    res += e * e;
+                }
+                res = Math.sqrt(res / centre);
+                int side = ml > 0 ? 1 : -1;
+                double latNear = a + b * WALL_NEAR_M;          // where the wall is just ahead of the user
+                boolean shallow = Math.abs(b) < WALL_MAX_SLOPE;  // within ~25 degrees of the walking direction
+                boolean clearOfBody = side * latNear > BODY_HALF_M;
+                if (res < WALL_LINE_STD_M && shallow && clearOfBody) {
+                    s.wallAlongside = side;
+                    // Converging: by the end of the lane the wall reaches the body's path.
+                    double latFar = a + b * NavigationAdvisor.RANGE_M;
+                    s.wallConverging = side * latFar < BODY_HALF_M;
+                    for (int k = 0; k < ptCount; k++) if (ptKind[k] == KIND_CENTRE) ptKind[k] = KIND_OBSTACLE;
+                    centre = 0;                                // not blocking the lane
+                }
             }
         }
 

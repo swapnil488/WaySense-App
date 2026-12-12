@@ -18,6 +18,7 @@ class NavigationAdvisor {
     private static final String DROP = "drop";
     private static final String STEP = "step";
     private static final String BEAR = "bear";       // gentle early turn towards the remembered route
+    private static final String WALL_SIDE = "wallside"; // wall beside the user closing in: keep away from it
     private static final float BEAR_RANGE_M = 2.2f;  // start bearing away when straight is blocked this close
     private static final float NO_WAY_M = 0.8f;
     private static final float BEAR_MAX_DEG = 30f;      // a bear is a small detour only
@@ -37,9 +38,9 @@ class NavigationAdvisor {
     private static final float HAZARD_FRACTION = 0.65f; // ...by this share of frames
     private static final long HAZARD_HOLD = 500;        // ...and have been seen for at least this long
     private static final long HAZARD_HOLD_URGENT = 250;
-    private static final long CLEAR_WINDOW = 1200;      // clear must hold this long...
+    private static final long CLEAR_WINDOW = 900;      // clear must hold this long...
     private static final float CLEAR_FRACTION = 0.75f;
-    private static final long MIN_DWELL = 1500;         // an instruction is kept at least this long
+    private static final long MIN_DWELL = 1200;         // an instruction is kept at least this long
     private static final long MIN_GAP = 3000;           // between any two announcements
     private static final long MIN_GAP_URGENT = 1200;
     private static final long REPEAT_HAZARD = 8000;     // re-announce a hazard that is still there
@@ -114,7 +115,8 @@ class NavigationAdvisor {
 
         String display = hazard ? textFor(stable, stableCause, stableUrgent) : "Path clear";
         return new Advice(stable, display, hazard && stableUrgent, speak, spokenCount,
-                stable == Action.STOP && DROP.equals(stableCause), BEAR.equals(stableCause));
+                stable == Action.STOP && DROP.equals(stableCause),
+                BEAR.equals(stableCause) || WALL_SIDE.equals(stableCause));
     }
 
     private Sample decide(Scene sc, long now) {
@@ -133,6 +135,9 @@ class NavigationAdvisor {
                     && sc.planClearM >= Math.max(BEAR_MIN_CLEAR_M, sc.straightClearM + 1.0f)) {
                 return new Sample(now, sc.planDeg < 0 ? Action.GO_LEFT : Action.GO_RIGHT, BEAR, false);
             }
+            if (sc.wallAlongside != 0 && sc.wallConverging) {
+                return new Sample(now, sc.wallAlongside > 0 ? Action.GO_LEFT : Action.GO_RIGHT, WALL_SIDE, false);
+            }
             return new Sample(now, Action.CLEAR, "", false);
         }
         if (sc.stepUp) return new Sample(now, Action.STOP, STEP, sc.nearestM < URGENT_M);
@@ -144,7 +149,14 @@ class NavigationAdvisor {
         if (sc.hasPlan) {
             if (sc.planClearM < NO_WAY_M) return new Sample(now, Action.STOP, why, urgent);
             if (Math.abs(sc.planDeg) >= 10f) {
-                return new Sample(now, sc.planDeg < 0 ? Action.GO_LEFT : Action.GO_RIGHT, why, urgent);
+                Action side = sc.planDeg < 0 ? Action.GO_LEFT : Action.GO_RIGHT;
+                // Stick to the side already given while it is still open (Dec 12 test: "go right"
+                // then "go left" 1.5 s later for the same desk).
+                if (preferredSide != null && side != preferredSide
+                        && (preferredSide == Action.GO_LEFT ? sc.leftFree : sc.rightFree)) {
+                    side = preferredSide;
+                }
+                return new Sample(now, side, why, urgent);
             }
         }
         Action a;
@@ -235,9 +247,11 @@ class NavigationAdvisor {
         switch (a) {
             case GO_LEFT:
                 if (BEAR.equals(cause)) return "Bear left.";
+                if (WALL_SIDE.equals(cause)) return "Wall on your right. Keep left.";
                 return urgent ? "Stop. Go left." : c + ". Go left.";
             case GO_RIGHT:
                 if (BEAR.equals(cause)) return "Bear right.";
+                if (WALL_SIDE.equals(cause)) return "Wall on your left. Keep right.";
                 return urgent ? "Stop. Go right." : c + ". Go right.";
             case STOP:
                 if (DROP.equals(cause)) return "Stop. Steps down.";
