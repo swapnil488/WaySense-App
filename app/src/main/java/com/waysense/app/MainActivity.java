@@ -395,7 +395,9 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
             final boolean floorFound = !Float.isNaN(fd.floorY);
             runOnUiThread(() -> {
                 if (!guiding) return;
-                overlay.setResults(detections, scene, mapping, advice.action != NavigationAdvisor.Action.CLEAR);
+                // Lane turns red only for something actually in the way, not for a gentle "bear".
+                overlay.setResults(detections, scene, mapping,
+                        advice.action != NavigationAdvisor.Action.CLEAR && !advice.gentle);
                 direction.setKind(kindFor(advice));
                 if (mapSnap != null) miniMap.update(mapSnap, scene.hasPlan, scene.planDeg, scene.planClearM);
                 decisionText.setText(advice.text);

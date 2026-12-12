@@ -15,10 +15,12 @@ final class OccupancyMap {
 
     static final float CELL_M = 0.1f;
     static final int N = 120;                      // 12 m x 12 m
-    private static final float FADE_S = 15f;
-    private static final float OBSTACLE_HIT = 0.12f;
-    private static final float FLOOR_HIT = 0.06f;
-    static final float BLOCKED = 0.5f;             // score above this = blocked (≈5 net obstacle hits)
+    // Tuned after the Dec 12 test: reflection specks were piling up as ghost obstacles, so an
+    // obstacle needs more agreeing hits, seeing clear floor wipes it faster, and memory is ~10 s.
+    private static final float FADE_S = 10f;
+    private static final float OBSTACLE_HIT = 0.08f;
+    private static final float FLOOR_HIT = 0.10f;
+    static final float BLOCKED = 0.6f;             // score above this = blocked (≈8 net obstacle hits)
     static final float FREE = -0.2f;
 
     private final float[] score = new float[N * N];

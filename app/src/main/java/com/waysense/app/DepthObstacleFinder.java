@@ -59,7 +59,14 @@ final class DepthObstacleFinder {
     private float[] ptX = new float[0], ptY = new float[0];
     private byte[] ptKind = new byte[0];
     private int ptCount;
-    private float[] centreFwd = new float[0], centreH = new float[0];
+    private float[] centreFwd = new float[0], centreH = new float[0], centreLat = new float[0];
+    private float[] tmpSort = new float[0];
+
+    // A wall running alongside the user (test video Dec 12): it grazes one edge of the lane along a
+    // long stretch, as a straight line. That is not "something in the way".
+    private static final float EDGE_LAT_M = 0.18f;       // points this far off-centre are at the lane edge
+    private static final float WALL_LINE_STD_M = 0.07f;  // ...and lie on a line this straight
+    private static final float WALL_MIN_SPAN_M = 0.6f;   // ...over at least this much distance ahead
 
     private static final byte KIND_OBSTACLE = 1;
     private static final byte KIND_CENTRE = 2;
@@ -73,7 +80,7 @@ final class DepthObstacleFinder {
         if (ptU.length < n) {
             ptU = new float[n]; ptV = new float[n]; ptFwd = new float[n]; ptLat = new float[n]; ptRel = new float[n];
             ptX = new float[n]; ptY = new float[n]; ptKind = new byte[n];
-            centreFwd = new float[n]; centreH = new float[n];
+            centreFwd = new float[n]; centreH = new float[n]; centreLat = new float[n]; tmpSort = new float[n];
         }
         ptCount = 0;
 
@@ -152,6 +159,7 @@ final class DepthObstacleFinder {
                     if (inLane) {
                         kind = KIND_CENTRE;
                         centreH[centre] = h;
+                        centreLat[centre] = lat;
                         centreFwd[centre++] = fwd;
                         latSum += lat;
                         if (lat < latMin) latMin = lat;
@@ -177,6 +185,30 @@ final class DepthObstacleFinder {
             ptKind[k] = kind;
         }
 
+        // ---- wall alongside (not blocking) ----
+        if (centre >= MIN_BLOCK_POINTS) {
+            int edgeL = 0, edgeR = 0;
+            float latMean = 0f;
+            for (int i = 0; i < centre; i++) {
+                if (centreLat[i] <= -EDGE_LAT_M) edgeL++;
+                else if (centreLat[i] >= EDGE_LAT_M) edgeR++;
+                latMean += centreLat[i];
+            }
+            latMean /= centre;
+            float var = 0f;
+            for (int i = 0; i < centre; i++) var += (centreLat[i] - latMean) * (centreLat[i] - latMean);
+            float std = (float) Math.sqrt(var / centre);
+            System.arraycopy(centreFwd, 0, tmpSort, 0, centre);
+            Arrays.sort(tmpSort, 0, centre);
+            float span = tmpSort[(int) (centre * 0.9f)] - tmpSort[centre / 10];
+            boolean oneEdge = edgeL >= 0.9f * centre || edgeR >= 0.9f * centre;
+            if (oneEdge && std < WALL_LINE_STD_M && span > WALL_MIN_SPAN_M) {
+                s.wallAlongside = edgeL > edgeR ? -1 : 1;
+                for (int k = 0; k < ptCount; k++) if (ptKind[k] == KIND_CENTRE) ptKind[k] = KIND_OBSTACLE;
+                centre = 0;                                    // don't treat it as blocking the lane
+            }
+        }
+
         // ---- blocked lane ----
         if (centre >= MIN_BLOCK_POINTS && centre >= MIN_BLOCK_SHARE * laneTotal) {
             s.centreBlocked = true;
@@ -186,7 +218,17 @@ final class DepthObstacleFinder {
             boolean spansLane = latMax - latMin > 1.6f * half;
             Arrays.sort(centreH, 0, centre);
             float tallest = centreH[Math.min(centre - 1, (int) (centre * 0.9f))];
-            s.stepUp = spansLane && tallest < STEP_MAX_HEIGHT_M;
+            // A real step is one edge right across the lane at one distance. Two low things at the
+            // two sides (a bed frame and a stool leg, Dec 12 test) are not a step.
+            int[] latBins = new int[5];
+            for (int i = 0; i < centre; i++) {
+                int bin = (int) ((centreLat[i] + half) / (2f * half) * 5f);
+                latBins[Math.max(0, Math.min(4, bin))]++;
+            }
+            boolean continuous = true;
+            for (int c : latBins) if (c < Math.max(3, centre / 20)) { continuous = false; break; }
+            float fwdSpread = centreFwd[(int) (centre * 0.9f)] - centreFwd[centre / 10];
+            s.stepUp = spansLane && continuous && fwdSpread < 0.35f && tallest < STEP_MAX_HEIGHT_M;
             boolean leftBlocked = left >= MIN_BLOCK_POINTS && left >= MIN_BLOCK_SHARE * leftTotal;
             boolean rightBlocked = right >= MIN_BLOCK_POINTS && right >= MIN_BLOCK_SHARE * rightTotal;
             s.wallLike = !s.stepUp && spansLane && leftBlocked && rightBlocked;

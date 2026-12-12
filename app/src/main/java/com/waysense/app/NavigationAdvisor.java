@@ -20,6 +20,8 @@ class NavigationAdvisor {
     private static final String BEAR = "bear";       // gentle early turn towards the remembered route
     private static final float BEAR_RANGE_M = 2.2f;  // start bearing away when straight is blocked this close
     private static final float NO_WAY_M = 0.8f;
+    private static final float BEAR_MAX_DEG = 30f;      // a bear is a small detour only
+    private static final float BEAR_MIN_CLEAR_M = 3.0f; // ...onto a properly clear way
 
     public static final float RANGE_M = 1.5f;        // scan the floor this far ahead
     public static final float URGENT_M = 0.6f;
@@ -123,8 +125,12 @@ class NavigationAdvisor {
         if (!sc.centreBlocked && !rememberedClose) {
             // Lane clear for now, but the remembered map says straight on runs into something soon
             // and there is a clearly better way: start bearing towards it early and gently.
-            if (sc.hasPlan && sc.straightClearM < BEAR_RANGE_M && Math.abs(sc.planDeg) >= 20f
-                    && sc.planClearM >= sc.straightClearM + 0.8f) {
+            // Only a small detour around something passable (e.g. a chair in a corridor), never a
+            // big turn: without knowing where the user is going, "most open direction" is not the
+            // right way (in the Dec 12 test it kept steering away from a door the user faced).
+            if (sc.hasPlan && sc.straightClearM < BEAR_RANGE_M && sc.straightClearM > NO_WAY_M
+                    && Math.abs(sc.planDeg) >= 10f && Math.abs(sc.planDeg) <= BEAR_MAX_DEG
+                    && sc.planClearM >= Math.max(BEAR_MIN_CLEAR_M, sc.straightClearM + 1.0f)) {
                 return new Sample(now, sc.planDeg < 0 ? Action.GO_LEFT : Action.GO_RIGHT, BEAR, false);
             }
             return new Sample(now, Action.CLEAR, "", false);

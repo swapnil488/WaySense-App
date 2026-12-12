@@ -33,6 +33,9 @@ final class Scene {
     /** 10 cm bands of the lane in which ordinary floor was seen (0..12). */
     public int floorBandsSeen;
 
+    /** A wall runs along one edge of the lane: -1 on the left, +1 on the right, 0 none. */
+    public int wallAlongside;
+
     public boolean dropOff;
     public float dropM = Float.POSITIVE_INFINITY;
 
