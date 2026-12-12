@@ -18,6 +18,16 @@ final class Scene {
     /** Lane blocked edge to edge, but only low down: a step or kerb. */
     public boolean stepUp;
 
+    /** Where the user is and faces (ARCore world, horizontal), when known. */
+    public boolean hasPose;
+    public float camX, camZ, fwdX, fwdZ;
+
+    /** Route from the remembered floor map (PathPlanner), when known. */
+    public boolean hasPlan;
+    public float planDeg;            // + = to the right
+    public float planClearM;
+    public float straightClearM;
+
     /** Floor height came from the depth points this frame (not assumed). */
     public boolean floorMeasured;
     /** 10 cm bands of the lane in which ordinary floor was seen (0..12). */

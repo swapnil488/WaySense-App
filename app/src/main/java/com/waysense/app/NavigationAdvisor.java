@@ -17,6 +17,9 @@ class NavigationAdvisor {
 
     private static final String DROP = "drop";
     private static final String STEP = "step";
+    private static final String BEAR = "bear";       // gentle early turn towards the remembered route
+    private static final float BEAR_RANGE_M = 2.2f;  // start bearing away when straight is blocked this close
+    private static final float NO_WAY_M = 0.8f;
 
     public static final float RANGE_M = 1.5f;        // scan the floor this far ahead
     public static final float URGENT_M = 0.6f;
@@ -26,13 +29,15 @@ class NavigationAdvisor {
     // Timing (ms). Slow enough for a person to feel / hear an instruction and act on it before it
     // changes: a new instruction must be steady for most of a second, and then stays for at least
     // MIN_DWELL unless something more dangerous appears.
-    private static final long HAZARD_WINDOW = 900;      // hazard must dominate this window...
-    private static final float HAZARD_FRACTION = 0.7f;  // ...by this share of frames
-    private static final long HAZARD_HOLD = 700;        // ...and have been seen for at least this long
-    private static final long HAZARD_HOLD_URGENT = 300;
-    private static final long CLEAR_WINDOW = 2000;      // clear must hold this long...
-    private static final float CLEAR_FRACTION = 0.85f;
-    private static final long MIN_DWELL = 2500;         // an instruction is kept at least this long
+    // The route planner already keeps the chosen way steady, so these can be shorter than in
+    // v2.1/v2.2 (which kept saying "wall ahead" for seconds after the way had cleared).
+    private static final long HAZARD_WINDOW = 800;      // hazard must dominate this window...
+    private static final float HAZARD_FRACTION = 0.65f; // ...by this share of frames
+    private static final long HAZARD_HOLD = 500;        // ...and have been seen for at least this long
+    private static final long HAZARD_HOLD_URGENT = 250;
+    private static final long CLEAR_WINDOW = 1200;      // clear must hold this long...
+    private static final float CLEAR_FRACTION = 0.75f;
+    private static final long MIN_DWELL = 1500;         // an instruction is kept at least this long
     private static final long MIN_GAP = 3000;           // between any two announcements
     private static final long MIN_GAP_URGENT = 1200;
     private static final long REPEAT_HAZARD = 8000;     // re-announce a hazard that is still there
@@ -44,9 +49,11 @@ class NavigationAdvisor {
         public final String speak;      // null = stay silent this frame
         public final int spokenCount;
         public final boolean dropOff;   // the STOP is for floor dropping away (stairs down, edge)
+        public final boolean gentle;    // an early "bear left/right" towards the route, not an obstacle in the lane
 
-        Advice(Action action, String text, boolean urgent, String speak, int spokenCount, boolean dropOff) {
+        Advice(Action action, String text, boolean urgent, String speak, int spokenCount, boolean dropOff, boolean gentle) {
             this.dropOff = dropOff;
+            this.gentle = gentle;
             this.action = action;
             this.text = text;
             this.urgent = urgent;
@@ -105,15 +112,35 @@ class NavigationAdvisor {
 
         String display = hazard ? textFor(stable, stableCause, stableUrgent) : "Path clear";
         return new Advice(stable, display, hazard && stableUrgent, speak, spokenCount,
-                stable == Action.STOP && DROP.equals(stableCause));
+                stable == Action.STOP && DROP.equals(stableCause), BEAR.equals(stableCause));
     }
 
     private Sample decide(Scene sc, long now) {
         if (sc.dropOff) return new Sample(now, Action.STOP, DROP, sc.dropM < 0.8f);
-        if (!sc.centreBlocked) return new Sample(now, Action.CLEAR, "", false);
+        // Something remembered right in front but no longer in view (e.g. a chair now below the
+        // camera's field of view) still counts as blocking.
+        boolean rememberedClose = sc.hasPlan && sc.straightClearM < URGENT_M;
+        if (!sc.centreBlocked && !rememberedClose) {
+            // Lane clear for now, but the remembered map says straight on runs into something soon
+            // and there is a clearly better way: start bearing towards it early and gently.
+            if (sc.hasPlan && sc.straightClearM < BEAR_RANGE_M && Math.abs(sc.planDeg) >= 20f
+                    && sc.planClearM >= sc.straightClearM + 0.8f) {
+                return new Sample(now, sc.planDeg < 0 ? Action.GO_LEFT : Action.GO_RIGHT, BEAR, false);
+            }
+            return new Sample(now, Action.CLEAR, "", false);
+        }
         if (sc.stepUp) return new Sample(now, Action.STOP, STEP, sc.nearestM < URGENT_M);
 
-        boolean urgent = sc.nearestM < URGENT_M;
+        boolean urgent = sc.centreBlocked ? sc.nearestM < URGENT_M : true;
+        String why = !sc.cause.isEmpty() ? sc.cause : sc.wallLike ? "wall" : "obstacle";
+        // The remembered route decides the side: it knows about things out of view and which way
+        // the space actually opens up, instead of guessing from this one frame.
+        if (sc.hasPlan) {
+            if (sc.planClearM < NO_WAY_M) return new Sample(now, Action.STOP, why, urgent);
+            if (Math.abs(sc.planDeg) >= 10f) {
+                return new Sample(now, sc.planDeg < 0 ? Action.GO_LEFT : Action.GO_RIGHT, why, urgent);
+            }
+        }
         Action a;
         if (sc.leftFree && sc.rightFree) {
             if (preferredSide != null) {
@@ -201,8 +228,10 @@ class NavigationAdvisor {
                 : Character.toUpperCase(cause.charAt(0)) + cause.substring(1);
         switch (a) {
             case GO_LEFT:
+                if (BEAR.equals(cause)) return "Bear left.";
                 return urgent ? "Stop. Go left." : c + ". Go left.";
             case GO_RIGHT:
+                if (BEAR.equals(cause)) return "Bear right.";
                 return urgent ? "Stop. Go right." : c + ". Go right.";
             case STOP:
                 if (DROP.equals(cause)) return "Stop. Steps down.";

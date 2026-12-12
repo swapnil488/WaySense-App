@@ -68,6 +68,8 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
     private GLSurfaceView surfaceView;
     private OverlayView overlay;
     private TextView beltText, distanceText, decisionText, depthText;
+    private DirectionView direction;
+    private MiniMapView miniMap;
     private Button guideButton, voiceButton, testButton, calibrateButton;
 
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -94,6 +96,8 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
     private final DepthObstacleFinder depthFinder = new DepthObstacleFinder();
     private final BoxGroundEstimator boxEstimator = new BoxGroundEstimator();
     private final NavigationAdvisor advisor = new NavigationAdvisor();
+    private final OccupancyMap floorMap = new OccupancyMap();     // remembers obstacles / free floor
+    private final PathPlanner planner = new PathPlanner();
     private TiltSensor tiltSensor;
 
     private volatile boolean guiding;
@@ -121,6 +125,9 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         distanceText = findViewById(R.id.distances);
         decisionText = findViewById(R.id.decision);
         depthText = findViewById(R.id.depth_status);
+        direction = findViewById(R.id.direction);
+        miniMap = findViewById(R.id.minimap);
+        depthFinder.setMap(floorMap);
         guideButton = findViewById(R.id.btn_guide);
         voiceButton = findViewById(R.id.btn_voice);
         testButton = findViewById(R.id.btn_test);
@@ -351,6 +358,10 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
             List<Detection> detections = new ArrayList<>();
             for (Detection d : all) if (!d.isOwnBody()) detections.add(d);
 
+            if (!fd.tracking) {                    // world coordinates can't be trusted: start over
+                floorMap.clear();
+                planner.reset();
+            }
             Scene scene;
             if (fd.hasDepth) {
                 scene = depthFinder.process(fd);
@@ -360,6 +371,19 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
             }
             long nowWall = System.currentTimeMillis();
             fuseBelt(scene, nowWall);
+
+            // Recall: choose the way from the remembered floor map, not just this frame.
+            float[] snap = null;
+            if (scene.hasPose && floorMap.isReady()) {
+                PathPlanner.Plan plan = planner.plan(floorMap, scene.camX, scene.camZ, scene.fwdX, scene.fwdZ);
+                scene.hasPlan = true;
+                scene.planDeg = plan.deg;
+                scene.planClearM = plan.clearM;
+                scene.straightClearM = plan.straightClearM;
+                snap = new float[MiniMapView.SIZE * MiniMapView.SIZE];
+                floorMap.snapshot(scene.camX, scene.camZ, scene.fwdX, scene.fwdZ, MiniMapView.SIZE, snap);
+            }
+            final float[] mapSnap = snap;
 
             ViewMapping mapping = new ViewMapping(fd);
             NavigationAdvisor.Advice advice = advisor.update(scene, SystemClock.elapsedRealtime());
@@ -372,6 +396,8 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
             runOnUiThread(() -> {
                 if (!guiding) return;
                 overlay.setResults(detections, scene, mapping, advice.action != NavigationAdvisor.Action.CLEAR);
+                direction.setKind(kindFor(advice));
+                if (mapSnap != null) miniMap.update(mapSnap, scene.hasPlan, scene.planDeg, scene.planClearM);
                 decisionText.setText(advice.text);
                 decisionText.setTextColor(advice.urgent ? Color.rgb(255, 82, 82) : Color.WHITE);
                 depthText.setText(getString(R.string.depth_line, getString(depthState),
@@ -414,9 +440,9 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         switch (a.action) {
             case GO_LEFT:
             case GO_RIGHT: {
-                if (now - lastPulseAt < 800) return null;
+                if (now - lastPulseAt < (a.gentle ? 1200 : 800)) return null;
                 lastPulseAt = now;
-                int strength = a.urgent ? 120 : 80;
+                int strength = a.urgent ? 120 : a.gentle ? 55 : 80;   // "bear" = soft nudge
                 return a.action == NavigationAdvisor.Action.GO_LEFT
                         ? Protocol.vibrate(strength, 0, 0, 250) : Protocol.vibrate(0, 0, strength, 250);
             }
@@ -431,6 +457,15 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
                 return Protocol.vibrate(0, 120, 0, 600);
             default:
                 return null;
+        }
+    }
+
+    private static DirectionView.Kind kindFor(NavigationAdvisor.Advice a) {
+        switch (a.action) {
+            case GO_LEFT: return a.gentle ? DirectionView.Kind.BEAR_LEFT : DirectionView.Kind.LEFT;
+            case GO_RIGHT: return a.gentle ? DirectionView.Kind.BEAR_RIGHT : DirectionView.Kind.RIGHT;
+            case STOP: return a.dropOff ? DirectionView.Kind.DROP : DirectionView.Kind.STOP;
+            default: return DirectionView.Kind.AHEAD;
         }
     }
 
@@ -456,13 +491,14 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
     private void setGuiding(boolean on) {
         guiding = on;
         guideButton.setText(on ? R.string.pause_guiding : R.string.start_guiding);
-        guideButton.setBackgroundColor(on ? Color.rgb(58, 58, 60) : Color.rgb(10, 132, 255));
+        guideButton.setBackgroundResource(on ? R.drawable.bg_button_dark : R.drawable.bg_button_primary);
         main.removeCallbacks(heartbeat);
         if (on) {
             main.post(heartbeat);
             speaker.inform(getString(R.string.guiding_on_spoken));
         } else {
             decisionText.setText(R.string.paused);
+            direction.setKind(DirectionView.Kind.PAUSED);
             speaker.inform(getString(R.string.guiding_off_spoken));
         }
     }

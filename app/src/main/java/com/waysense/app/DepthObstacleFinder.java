@@ -49,6 +49,10 @@ final class DepthObstacleFinder {
     private static final int HIST_N = 75;
     private final int[] hist = new int[HIST_N];
     private float floorRelSmoothed = Float.NaN;               // floor height relative to camera
+    private OccupancyMap map;                                 // optional: remembers what was seen
+    private static final float MAP_RANGE_M = 4.0f;
+
+    void setMap(OccupancyMap map) { this.map = map; }
 
     // Per-pixel results of the last frame (reused)
     private float[] ptU = new float[0], ptV = new float[0], ptFwd = new float[0], ptLat = new float[0], ptRel = new float[0];
@@ -80,6 +84,8 @@ final class DepthObstacleFinder {
         if (hn < 0.2f) return s;                       // pointing straight down/up: no "ahead"
         float fwdX = fx3 / hn, fwdZ = fz3 / hn;
         float rightX = -fwdZ, rightZ = fwdX;
+        s.hasPose = true;
+        s.camX = camX; s.camZ = camZ; s.fwdX = fwdX; s.fwdZ = fwdZ;
 
         // ---- pass 1: trusted depth pixels -> points; floor histogram ----
         Arrays.fill(hist, 0);
@@ -125,6 +131,8 @@ final class DepthObstacleFinder {
         int centre = 0, left = 0, right = 0, laneTotal = 0, leftTotal = 0, rightTotal = 0;
         float latSum = 0f, latMin = Float.POSITIVE_INFINITY, latMax = Float.NEGATIVE_INFINITY;
         int[] bandFloor = new int[BANDS], bandBelow = new int[BANDS], bandAll = new int[BANDS];
+        boolean feedMap = map != null && s.floorMeasured;
+        if (map != null) map.beginFrame(camX, camZ, System.currentTimeMillis());
 
         for (int k = 0; k < ptCount; k++) {
             float fwd = ptFwd[k], lat = ptLat[k];
@@ -154,6 +162,11 @@ final class DepthObstacleFinder {
                         right++;
                     }
                 }
+            }
+            if (feedMap && fwd <= MAP_RANGE_M) {
+                float wx = camX + fwd * fwdX + lat * rightX, wz = camZ + fwd * fwdZ + lat * rightZ;
+                if (h > OBSTACLE_MIN_HEIGHT_M && h < OBSTACLE_MAX_HEIGHT_M) map.addObstacle(wx, wz);
+                else if (Math.abs(h) <= FLOOR_BAND_M) map.addFloor(wx, wz);
             }
             if (inLane && fwd >= BAND_START_M && fwd < BAND_START_M + BANDS * BAND_M) {
                 int b = (int) ((fwd - BAND_START_M) / BAND_M);

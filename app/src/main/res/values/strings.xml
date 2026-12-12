@@ -7,22 +7,23 @@
 
     <string name="start_guiding">Start guiding</string>
     <string name="pause_guiding">Pause guiding</string>
-    <string name="voice_on">Voice: on</string>
-    <string name="voice_off">Voice: off</string>
+    <string name="voice_on">Voice on</string>
+    <string name="voice_off">Voice off</string>
     <string name="test_motors">Test motors</string>
-    <string name="calibrate_floor">Calibrate floor</string>
+    <string name="minimap_desc">Map of the floor the app remembers</string>
+    <string name="calibrate_floor">Calibrate</string>
 
-    <string name="belt_connected">Belt connected</string>
-    <string name="belt_connected_fw">Belt connected (firmware %1$s)</string>
-    <string name="belt_searching">Searching for belt…</string>
-    <string name="belt_connecting">Connecting to belt…</string>
-    <string name="belt_disconnected">Belt not connected</string>
-    <string name="bluetooth_off">Bluetooth is off</string>
+    <string name="belt_connected">● Belt connected</string>
+    <string name="belt_connected_fw">● Belt connected · firmware %1$s</string>
+    <string name="belt_searching">● Searching for belt…</string>
+    <string name="belt_connecting">● Connecting to belt…</string>
+    <string name="belt_disconnected">● Belt not connected</string>
+    <string name="bluetooth_off">● Bluetooth is off</string>
     <string name="need_bluetooth">Bluetooth permission needed to reach the belt</string>
     <string name="need_camera">Camera permission is needed for guidance</string>
 
-    <string name="distances">Forward: %1$s   Floor: %2$s   (normal floor %3$s)</string>
-    <string name="no_data">Forward: –   Floor: –</string>
+    <string name="distances">Ahead %1$s · Floor %2$s (normal %3$s)</string>
+    <string name="no_data">Belt sensors: no data</string>
     <string name="not_set">not set</string>
     <string name="clear_range">clear</string>
     <string name="fault">fault</string>
@@ -37,7 +38,7 @@
 
     <string name="arcore_missing">ARCore is not available on this phone (%1$s). Guidance needs Google Play Services for AR.</string>
     <string name="camera_busy">Camera not available. Close other camera apps and reopen WaySense.</string>
-    <string name="depth_line">%1$s · %2$s · lane 1.5 m</string>
+    <string name="depth_line">%1$s · %2$s</string>
     <string name="depth_ok">Depth ✓</string>
     <string name="depth_unsupported">No depth on this phone (weaker fallback)</string>
     <string name="depth_warming">Depth warming up</string>
