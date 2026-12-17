@@ -43,6 +43,8 @@ final class OutdoorNavigator implements LocationListener, SensorEventListener {
 
     private static final String TAG = "WaySense";
     private static final String ROUTES_URL = "https://routes.googleapis.com/directions/v2:computeRoutes";
+    private static final String PLACES_URL = "https://places.googleapis.com/v1/places:searchText";
+    private static final String PLACES_FIELDS = "places.displayName,places.location,places.formattedAddress";
     private static final String FIELD_MASK = "routes.distanceMeters,routes.duration,"
             + "routes.legs.steps.navigationInstruction,routes.legs.steps.distanceMeters,"
             + "routes.legs.steps.startLocation,routes.legs.steps.endLocation,"
@@ -76,7 +78,9 @@ final class OutdoorNavigator implements LocationListener, SensorEventListener {
     private final Sensor rotation;
 
     private String apiKey = "";
-    private String destination;
+    private String destination;              // what the user said
+    private String destinationLabel;         // what Google found ("DMart, Sector 19")
+    private double[] destinationLatLng;      // found once, so re-routes go to the same place
     private final List<Step> steps = new ArrayList<>();
     private final List<double[]> path = new ArrayList<>();  // whole route
     private final List<Double> pathCum = new ArrayList<>();
@@ -142,6 +146,8 @@ final class OutdoorNavigator implements LocationListener, SensorEventListener {
         path.clear();
         pathCum.clear();
         destination = null;
+        destinationLabel = null;
+        destinationLatLng = null;
         announcedStep = turnNowStep = -1;
     }
 
@@ -150,6 +156,8 @@ final class OutdoorNavigator implements LocationListener, SensorEventListener {
         if (!hasKey()) { voice.say("Outdoor mode needs a Google Maps key. Ask a sighted helper to add it in settings.", true); return; }
         if (!locationOn()) { voice.say("Location is turned off. Turn on location to use outdoor mode.", true); return; }
         destination = place;
+        destinationLabel = null;
+        destinationLatLng = null;
         if (last == null) {
             voice.say("Finding where you are. One moment.", false);
             main.postDelayed(() -> { if (destination != null && !hasRoute()) requestRoute(true); }, 6000);
@@ -179,7 +187,11 @@ final class OutdoorNavigator implements LocationListener, SensorEventListener {
     private void requestRoute(boolean announce) {
         if (destination == null || routing) return;
         final Location from = last;
-        if (from == null) { voice.say("I still can't find where you are. Try again outside, away from tall buildings.", true); return; }
+        if (from == null) {
+            lastError = "No location fix.";
+            voice.say("I still can't find where you are. Try again outside, away from tall buildings.", true);
+            return;
+        }
         routing = true;
         lastRerouteAt = System.currentTimeMillis();
         final String dest = destination;
@@ -193,14 +205,28 @@ final class OutdoorNavigator implements LocationListener, SensorEventListener {
                 JSONObject body = new JSONObject();
                 body.put("origin", new JSONObject().put("location", new JSONObject().put("latLng",
                         new JSONObject().put("latitude", from.getLatitude()).put("longitude", from.getLongitude()))));
-                body.put("destination", new JSONObject().put("address", dest));
+                // Spoken names are usually shops, stations or "nearest chemist", not street addresses:
+                // look them up near the user first (Places text search), then route to that point.
+                if (destinationLatLng == null) {
+                    String[] label = new String[1];
+                    double[] found = findPlace(dest, from, key, label);
+                    if (found != null) { destinationLatLng = found; destinationLabel = label[0]; }
+                }
+                if (destinationLatLng != null) {
+                    body.put("destination", new JSONObject().put("location", new JSONObject().put("latLng",
+                            new JSONObject().put("latitude", destinationLatLng[0]).put("longitude", destinationLatLng[1]))));
+                } else {
+                    body.put("destination", new JSONObject().put("address", dest));   // fall back: maybe it is an address
+                }
                 body.put("travelMode", "WALK");
                 body.put("languageCode", "en-IN");
                 body.put("units", "METRIC");
-                JSONObject res = post(body.toString(), key);
+                JSONObject res = post(ROUTES_URL, FIELD_MASK, body.toString(), key);
                 JSONArray routes = res.optJSONArray("routes");
                 if (routes == null || routes.length() == 0) {
-                    error = "I couldn't find a walking route to " + dest + ".";
+                    error = destinationLatLng == null
+                            ? "I couldn't find " + dest + " near you. Try saying the area or full name, like D Mart Ulwe."
+                            : "I found " + destinationLabel + ", but Google has no walking route there.";
                 } else {
                     JSONObject route = routes.getJSONObject(0);
                     totalM = route.optInt("distanceMeters");
@@ -230,11 +256,13 @@ final class OutdoorNavigator implements LocationListener, SensorEventListener {
             } catch (Exception e) {
                 Log.e(TAG, "Route request failed", e);
                 String m = String.valueOf(e.getMessage());
+                lastDetail = e.getClass().getSimpleName() + ": " + (m.length() > 200 ? m.substring(0, 200) : m);
                 error = m.contains("403") || m.contains("PERMISSION_DENIED") || m.contains("API key")
                         ? "Google refused the request. Check the Maps key and that the Routes API is enabled."
                         : "I couldn't get directions. Check the internet connection.";
             }
             final String err = error;
+            if (error != null) lastError = error;
             final double[] e2 = gotEnd;
             final int tm = totalM, sec = seconds;
             main.post(() -> {
@@ -243,7 +271,7 @@ final class OutdoorNavigator implements LocationListener, SensorEventListener {
                 install(got, e2);
                 if (announce) {
                     int min = Math.max(1, Math.round(sec / 60f));
-                    voice.say(String.format(Locale.US, "Route to %s: %s, about %d minute%s. %s.", dest, metres(tm), min,
+                    voice.say(String.format(Locale.US, "Route to %s: %s, about %d minute%s. %s.", destinationName(), metres(tm), min,
                             min == 1 ? "" : "s", steps.get(0).instruction), true);
                 } else {
                     voice.say("New route. " + steps.get(0).instruction + ".", true);
@@ -255,15 +283,57 @@ final class OutdoorNavigator implements LocationListener, SensorEventListener {
         });
     }
 
-    private JSONObject post(String json, String key) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(ROUTES_URL).openConnection();
+    /** Places text search near the user. Returns {lat, lng} and the spoken label, or null. */
+    private double[] findPlace(String spoken, Location near, String key, String[] label) {
+        try {
+            String q = spoken.trim();
+            boolean nearest = q.toLowerCase(Locale.ROOT).matches("^(the )?(nearest|closest|nearby) .*");
+            if (nearest) q = q.replaceFirst("(?i)^(the )?(nearest|closest|nearby) ", "");
+            JSONObject body = new JSONObject()
+                    .put("textQuery", q)
+                    .put("languageCode", "en")
+                    .put("regionCode", "IN")
+                    .put("pageSize", 1)
+                    .put("rankPreference", nearest ? "DISTANCE" : "RELEVANCE")
+                    .put("locationBias", new JSONObject().put("circle", new JSONObject()
+                            .put("center", new JSONObject().put("latitude", near.getLatitude()).put("longitude", near.getLongitude()))
+                            .put("radius", nearest ? 3000.0 : 15000.0)));
+            JSONArray places = post(PLACES_URL, PLACES_FIELDS, body.toString(), key).optJSONArray("places");
+            if (places == null || places.length() == 0) return null;
+            JSONObject p = places.getJSONObject(0);
+            JSONObject loc = p.getJSONObject("location");
+            String name = p.optJSONObject("displayName") != null ? p.getJSONObject("displayName").optString("text", q) : q;
+            String addr = p.optString("formattedAddress", "");
+            String[] parts = addr.split(",");          // "..., Ulwe, Navi Mumbai, Maharashtra 410206, India" -> "Ulwe"
+            String area = parts.length >= 4 ? parts[parts.length - 4].trim() : "";
+            label[0] = area.isEmpty() || name.contains(area) ? name : name + ", " + area;
+            return new double[]{loc.getDouble("latitude"), loc.getDouble("longitude")};
+        } catch (Exception e) {
+            Log.w(TAG, "Place search failed", e);
+            String m = String.valueOf(e.getMessage());
+            lastPlacesError = m.contains("403") ? "Places API refused the key." : "Place search failed: " + (m.length() > 120 ? m.substring(0, 120) : m);
+            return null;
+        }
+    }
+
+    volatile String lastPlacesError = "";
+    volatile String lastError = "", lastDetail = "";
+
+    /** For settings: what went wrong last time. */
+    String problem() {
+        String p = lastError + (lastDetail.isEmpty() ? "" : " (" + lastDetail + ")") + (lastPlacesError.isEmpty() ? "" : " " + lastPlacesError);
+        return p.trim();
+    }
+
+    private JSONObject post(String url, String fieldMask, String json, String key) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setRequestMethod("POST");
         c.setConnectTimeout(10_000);
         c.setReadTimeout(15_000);
         c.setDoOutput(true);
         c.setRequestProperty("Content-Type", "application/json");
         c.setRequestProperty("X-Goog-Api-Key", key);
-        c.setRequestProperty("X-Goog-FieldMask", FIELD_MASK);
+        c.setRequestProperty("X-Goog-FieldMask", fieldMask);
         c.setRequestProperty("X-Android-Package", context.getPackageName());
         try (OutputStream o = c.getOutputStream()) { o.write(json.getBytes(StandardCharsets.UTF_8)); }
         int code = c.getResponseCode();
@@ -497,7 +567,9 @@ final class OutdoorNavigator implements LocationListener, SensorEventListener {
         return s == null || s.isEmpty() ? "continue" : Character.toLowerCase(s.charAt(0)) + s.substring(1);
     }
 
-    private String destinationName() { return destination == null ? "your destination" : destination; }
+    private String destinationName() {
+        return destinationLabel != null ? destinationLabel : destination == null ? "your destination" : destination;
+    }
 
     void shutdown() {
         stopSensors();

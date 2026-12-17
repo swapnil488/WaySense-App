@@ -1021,7 +1021,8 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         info.setText(getString(R.string.settings_info,
                 (fb ? getString(R.string.gemini_ready) : FirebaseSetup.problem())
                         + (SceneDescriber.lastError.isEmpty() ? "" : "\nLast Gemini error: "
-                        + SceneDescriber.lastError.substring(0, Math.min(300, SceneDescriber.lastError.length()))),
+                        + SceneDescriber.lastError.substring(0, Math.min(300, SceneDescriber.lastError.length())))
+                        + (navigator.problem().isEmpty() ? "" : "\nLast route problem: " + navigator.problem()),
                 token == null ? getString(R.string.token_none) : token));
         info.setTextIsSelectable(true);
         EditText key = new EditText(this);
