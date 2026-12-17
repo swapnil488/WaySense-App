@@ -62,6 +62,7 @@ final class IndoorMap {
         }
     }
 
+    String name = "Main floor";                                // one map per floor
     final List<Place> places = new ArrayList<>();
     final List<List<float[]>> paths = new ArrayList<>();      // each point {x, z}
     final List<Marker> markers = new ArrayList<>();
@@ -97,8 +98,11 @@ final class IndoorMap {
         if (q.isEmpty()) return null;
         Place best = null;
         int bestScore = Integer.MAX_VALUE;
+        String qDigits = q.replaceAll("[^0-9]+", " ").trim();
         for (Place p : places) {
             String n = normalize(p.name);
+            // "room 215" must never match "room 115": numbers have to be exactly the same
+            if (!qDigits.equals(n.replaceAll("[^0-9]+", " ").trim())) continue;
             int score;
             if (n.equals(q)) score = 0;
             else if (n.contains(q) || q.contains(n)) score = 1;

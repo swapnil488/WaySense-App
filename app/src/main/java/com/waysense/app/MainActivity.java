@@ -141,7 +141,9 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
     private SceneDescriber describer;
     private OutdoorNavigator navigator;
     private IndoorNavigator indoor;
-    private static final String[] MARKER_FILES = {"markers/marker_1.png", "markers/marker_2.png", "markers/marker_3.png"};
+    static final int MARKER_COUNT = 100;                         // assets/markers/marker_1.jpg .. marker_100.jpg
+    private static final int MARKER_DB_VERSION = 2;              // bump when the marker pictures change
+    private Config arConfig;
     private static final float MARKER_WIDTH_M = 0.18f;          // printed size, edge to edge of the picture
     private ToneGenerator tone;
     /** Look mode: the next analysed camera frame is handed here (upright, downscaled). */
@@ -320,8 +322,9 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
                 config.setFocusMode(Config.FocusMode.AUTO);
                 config.setLightEstimationMode(Config.LightEstimationMode.DISABLED);
                 config.setUpdateMode(Config.UpdateMode.LATEST_CAMERA_IMAGE);
-                config.setAugmentedImageDatabase(markerDatabase(s));     // Indoor mode wall markers
                 s.configure(config);
+                arConfig = config;
+                loadMarkersInBackground(s);                             // Indoor mode wall markers
                 sensorRotation = computeRotation(s.getCameraConfig().getCameraId());
                 session = s;
             } catch (Exception e) {
@@ -343,18 +346,49 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         arRunning = true;
     }
 
-    /** The printed Indoor markers, at their real size so ARCore knows how far away they are. */
-    private AugmentedImageDatabase markerDatabase(Session s) {
-        AugmentedImageDatabase db = new AugmentedImageDatabase(s);
-        for (String f : MARKER_FILES) {
-            try (java.io.InputStream in = getAssets().open(f)) {
-                Bitmap bmp = BitmapFactory.decodeStream(in);
-                db.addImage(f, bmp, MARKER_WIDTH_M);
-            } catch (Exception e) {
-                Log.w(TAG, "Marker " + f + " not usable", e);
+    /**
+     * The printed Indoor markers, at their real size so ARCore knows how far away they are.
+     * Adding 100 pictures takes a few seconds, so it runs in the background once and is cached
+     * (ARCore's serialized database); later starts just load the cache.
+     */
+    private void loadMarkersInBackground(Session s) {
+        new Thread(() -> {
+            java.io.File cache = new java.io.File(getFilesDir(), "markers_v" + MARKER_DB_VERSION + ".imgdb");
+            AugmentedImageDatabase db = null;
+            if (cache.exists()) {
+                try (java.io.InputStream in = new java.io.FileInputStream(cache)) {
+                    db = AugmentedImageDatabase.deserialize(s, in);
+                } catch (Exception e) {
+                    Log.w(TAG, "Marker cache unreadable, rebuilding", e);
+                }
             }
-        }
-        return db;
+            if (db == null) {
+                db = new AugmentedImageDatabase(s);
+                for (int n = 1; n <= MARKER_COUNT; n++) {
+                    try (java.io.InputStream in = getAssets().open("markers/marker_" + n + ".jpg")) {
+                        db.addImage("marker_" + n, BitmapFactory.decodeStream(in), MARKER_WIDTH_M);
+                    } catch (Exception e) {
+                        Log.w(TAG, "Marker " + n + " not usable", e);
+                    }
+                }
+                try (java.io.OutputStream out = new java.io.FileOutputStream(cache)) {
+                    db.serialize(out);
+                } catch (Exception e) {
+                    Log.w(TAG, "Couldn't cache markers", e);
+                }
+            }
+            final AugmentedImageDatabase ready = db;
+            runOnUiThread(() -> {
+                if (session != s || arConfig == null) return;
+                try {
+                    arConfig.setAugmentedImageDatabase(ready);
+                    s.configure(arConfig);
+                    Log.i(TAG, "Markers ready: " + ready.getNumImages());
+                } catch (Exception e) {
+                    Log.e(TAG, "Couldn't enable markers", e);
+                }
+            });
+        }, "markers").start();
     }
 
     /** GL thread: a wall marker in full view tells Indoor mode where the saved map is. */
@@ -368,7 +402,8 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
             float[] n = p.getYAxis();                  // out of the picture: into the room for a wall marker
             if (Math.abs(n[1]) > 0.7f) n = p.getZAxis(); // lying flat: use the picture's "down" direction
             if (n[0] * n[0] + n[2] * n[2] < 0.05f) continue;
-            int id = java.util.Arrays.asList(MARKER_FILES).indexOf(img.getName());
+            int id = -1;
+            try { id = Integer.parseInt(img.getName().substring("marker_".length())) - 1; } catch (Exception ignored) { }
             if (id >= 0) indoor.onMarker(id, p.tx(), p.tz(), IndoorMap.ang(n[0], n[2]), now);
         }
     }

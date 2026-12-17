@@ -95,9 +95,9 @@ public final class IndoorSim {
     static final class Said { final float t; final String text; Said(float t, String text) { this.t = t; this.text = text; } }
 
     static final class MemStore implements IndoorNavigator.Store {
-        IndoorMap saved;
-        public IndoorMap load() { return saved; }
-        public void save(IndoorMap m) { saved = m; }
+        List<IndoorMap> saved;
+        public List<IndoorMap> load() { return saved; }
+        public void save(List<IndoorMap> floors) { saved = new ArrayList<>(floors); }
     }
 
     static final List<Said> heard = new ArrayList<>();
@@ -162,7 +162,7 @@ public final class IndoorSim {
                 new String[]{null, null, null, null, "this is the bedroom"}, false);
         nav.command("stop recording", now[0]);
         // the helper also walks to each marker so it gets saved (they are on the routes, but face sideways)
-        return store.saved;
+        return store.saved.get(0);
     }
 
     static void helperWalk(IndoorNavigator nav, Tracker tr, VirtualRoom room, Random rnd, long[] now, float[][] pts,
@@ -230,7 +230,7 @@ public final class IndoorSim {
 
     static Outcome guide(Test T, IndoorMap recorded, long seed, boolean verbose) {
         MemStore store = new MemStore();
-        store.saved = copy(recorded);
+        store.saved = new ArrayList<>(List.of(copy(recorded)));
         heard.clear();
         IndoorNavigator nav = navigator(store);
         nav.belt = T.belt;
