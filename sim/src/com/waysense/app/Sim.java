@@ -43,7 +43,7 @@ public final class Sim {
         Dist dist = (x, z, y, t) -> Float.POSITIVE_INFINITY;
         boolean follow;                                // the user obeys the app and heads for the goal
         float goalX, goalZ, timeLimit = 60f;
-        float startYaw = 0f;
+        float startYaw = 0f, startX = 0f;
         boolean belt = true;
         boolean usedBefore = true;                     // the app knows the camera height from earlier walks
         Float pitch;
@@ -250,7 +250,7 @@ public final class Sim {
 
         float x, z, yaw;
         int seg = 0;
-        if (sc.follow) { x = 0; z = 0; yaw = sc.startYaw; }
+        if (sc.follow) { x = sc.startX; z = 0; yaw = sc.startYaw; }
         else { x = sc.path.get(0)[0]; z = sc.path.get(0)[1]; yaw = headingTo(x, z, sc.path.get(1)[0], sc.path.get(1)[1]); }
         float stoppedFor = 0f;
         float turnTarget = Float.NaN, turnReachedAt = -1f;      // "go left/right": turn ~45 degrees, then walk

@@ -10,6 +10,7 @@ import android.content.pm.PackageManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Matrix;
 import android.media.AudioManager;
@@ -43,6 +44,10 @@ import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.ContextCompat;
 
 import com.google.ar.core.ArCoreApk;
+import com.google.ar.core.AugmentedImage;
+import com.google.ar.core.AugmentedImageDatabase;
+import com.google.ar.core.Pose;
+import com.google.ar.core.TrackingState;
 import com.google.ar.core.Config;
 import com.google.ar.core.Frame;
 import com.google.ar.core.Session;
@@ -134,6 +139,9 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
     private VoiceInput voiceInput;
     private SceneDescriber describer;
     private OutdoorNavigator navigator;
+    private IndoorNavigator indoor;
+    private static final String[] MARKER_FILES = {"markers/marker_1.png", "markers/marker_2.png", "markers/marker_3.png"};
+    private static final float MARKER_WIDTH_M = 0.18f;          // printed size, edge to edge of the picture
     private ToneGenerator tone;
     /** Look mode: the next analysed camera frame is handed here (upright, downscaled). */
     private final AtomicReference<java.util.function.Consumer<Bitmap>> pendingShot = new AtomicReference<>();
@@ -179,6 +187,9 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         String mapsKey = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_MAPS_KEY, "");
         if (mapsKey.isEmpty()) mapsKey = assetText("maps_api_key.txt");   // built in on the PC, not in Git
         navigator.setApiKey(mapsKey);
+        indoor = new IndoorNavigator((text, important) -> main.post(() -> {
+            if (important) speaker.urgent(text); else speaker.say(text);
+        }), new IndoorStore(this));
         try { tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 70); } catch (RuntimeException e) { tone = null; }
         analysisExecutor.execute(() -> FirebaseSetup.init(this));
         modeChip = findViewById(R.id.mode_chip);
@@ -307,6 +318,7 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
                 config.setFocusMode(Config.FocusMode.AUTO);
                 config.setLightEstimationMode(Config.LightEstimationMode.DISABLED);
                 config.setUpdateMode(Config.UpdateMode.LATEST_CAMERA_IMAGE);
+                config.setAugmentedImageDatabase(markerDatabase(s));     // Indoor mode wall markers
                 s.configure(config);
                 sensorRotation = computeRotation(s.getCameraConfig().getCameraId());
                 session = s;
@@ -327,6 +339,36 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         surfaceView.onResume();
         tiltSensor.start();
         arRunning = true;
+    }
+
+    /** The printed Indoor markers, at their real size so ARCore knows how far away they are. */
+    private AugmentedImageDatabase markerDatabase(Session s) {
+        AugmentedImageDatabase db = new AugmentedImageDatabase(s);
+        for (String f : MARKER_FILES) {
+            try (java.io.InputStream in = getAssets().open(f)) {
+                Bitmap bmp = BitmapFactory.decodeStream(in);
+                db.addImage(f, bmp, MARKER_WIDTH_M);
+            } catch (Exception e) {
+                Log.w(TAG, "Marker " + f + " not usable", e);
+            }
+        }
+        return db;
+    }
+
+    /** GL thread: a wall marker in full view tells Indoor mode where the saved map is. */
+    private void checkMarkers(Frame frame) {
+        if (mode != Mode.INDOOR) return;
+        long now = SystemClock.elapsedRealtime();
+        for (AugmentedImage img : frame.getUpdatedTrackables(AugmentedImage.class)) {
+            if (img.getTrackingState() != TrackingState.TRACKING
+                    || img.getTrackingMethod() != AugmentedImage.TrackingMethod.FULL_TRACKING) continue;
+            Pose p = img.getCenterPose();
+            float[] n = p.getYAxis();                  // out of the picture: into the room for a wall marker
+            if (Math.abs(n[1]) > 0.7f) n = p.getZAxis(); // lying flat: use the picture's "down" direction
+            if (n[0] * n[0] + n[2] * n[2] < 0.05f) continue;
+            int id = java.util.Arrays.asList(MARKER_FILES).indexOf(img.getName());
+            if (id >= 0) indoor.onMarker(id, p.tx(), p.tz(), IndoorMap.ang(n[0], n[2]), now);
+        }
     }
 
     @Override
@@ -391,6 +433,7 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
             s.setCameraTextureName(background.getTextureId());
             Frame frame = s.update();
             background.draw(frame);
+            checkMarkers(frame);
             if (guiding && detector != null && busy.compareAndSet(false, true)) {
                 FrameData fd = grabber.grab(s, frame, depthEnabled, sensorRotation, viewWidth, viewHeight);
                 if (fd == null) busy.set(false);
@@ -432,6 +475,9 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
             }
             long nowWall = System.currentTimeMillis();
             fuseBelt(scene, nowWall);
+            if (mode == Mode.INDOOR) feedIndoor(fd);
+            float[] goal = mode == Mode.INDOOR ? indoor.goalDir() : null;
+            if (goal != null) planner.setGoal(goal[0], goal[1]); else planner.setGoal(Float.NaN, Float.NaN);
 
             // Recall: choose the way from the remembered floor map, not just this frame.
             float[] snap = null;
@@ -450,7 +496,16 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
 
             ViewMapping mapping = new ViewMapping(fd);
             NavigationAdvisor.Advice advice = advisor.update(scene, SystemClock.elapsedRealtime());
-            String haptic = ble.isConnected() ? hapticFor(advice, nowWall) : null;
+            String hapticNow = ble.isConnected() ? hapticFor(advice, nowWall) : null;
+            if (hapticNow == null && mode == Mode.INDOOR && ble.isConnected()
+                    && advice.action == NavigationAdvisor.Action.CLEAR && nowWall - lastPulseAt > 900) {
+                int st = indoor.steer();           // route heading: soft nudge on the side to turn to
+                if (st != 0) {
+                    lastPulseAt = nowWall;
+                    hapticNow = st < 0 ? Protocol.vibrate(50, 0, 0, 150) : Protocol.vibrate(0, 0, 50, 150);
+                }
+            }
+            final String haptic = hapticNow;
 
             final int depthState = fd.hasDepth ? R.string.depth_ok
                     : !depthEnabled ? R.string.depth_unsupported
@@ -477,6 +532,13 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         } finally {
             busy.set(false);
         }
+    }
+
+    /** Camera position and facing (on the floor plane) for Indoor mode. */
+    private void feedIndoor(FrameData fd) {
+        float[] m = fd.pose;
+        indoor.belt = ble.isConnected();
+        indoor.onPose(fd.tracking, m[12], m[14], -m[8], -m[10], SystemClock.elapsedRealtime());
     }
 
     /**
@@ -763,6 +825,7 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         mode = m;
         renderMode();
         if (old == Mode.OUTDOOR && m != Mode.OUTDOOR) navigator.stopSensors();
+        if (old == Mode.INDOOR && m != Mode.INDOOR) indoor.leave();
         if (m == Mode.OUTDOOR) {
             if (granted(Manifest.permission.ACCESS_FINE_LOCATION)) navigator.startSensors();
             else locationLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION);
@@ -771,10 +834,11 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
             @Override public void onAnswer(String text) { speaker.say(text); }
             @Override public void onFailed(String why) { }
         });
-        if (!guiding && m != Mode.INDOOR) setGuiding(true);
+        if (!guiding) setGuiding(true);
         if (announce) {
             boolean first = hintGiven.add(m);
-            speaker.now(first || m == Mode.INDOOR ? m.spoken + ". " + m.hint : m.spoken + ".");
+            String extra = m == Mode.INDOOR && !first ? " " + indoor.status() : "";
+            speaker.now(first ? m.spoken + ". " + m.hint : m.spoken + "." + extra);
             if (ble.isConnected()) ble.send(Protocol.vibrate(60, 60, 60, 80));   // tap: mode changed
         }
     }
@@ -797,7 +861,7 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
                 navigator.repeat();
                 break;
             case INDOOR:
-                speaker.now(Mode.INDOOR.hint);
+                speaker.now(indoor.status());
                 break;
         }
     }
@@ -827,7 +891,13 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
     private void onVoice(String raw) {
         String text = raw.trim();
         String lower = text.toLowerCase(Locale.ROOT);
+        if (mode == Mode.INDOOR && indoor.command(text, SystemClock.elapsedRealtime())) return;
         String place = stripPrefix(lower, text, "take me to", "navigate to", "go to", "directions to", "how do i get to");
+        if (place != null && mode == Mode.WALK && indoor.knowsPlace(place)) {   // a saved room: indoor route
+            setMode(Mode.INDOOR, false);
+            indoor.command(text, SystemClock.elapsedRealtime());
+            return;
+        }
         if (place != null && !place.isEmpty() && mode != Mode.LOOK) {      // works from any mode except Look
             if (mode != Mode.OUTDOOR) setMode(Mode.OUTDOOR, false);
             speaker.now("Finding a route to " + place + ".");
@@ -907,6 +977,22 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         key.setText(savedKey.isEmpty() ? assetText("maps_api_key.txt") : savedKey);
         box.addView(info);
         box.addView(key);
+        TextView indoorInfo = new TextView(this);
+        indoorInfo.setText(getString(R.string.indoor_summary, indoor.summary()));
+        indoorInfo.setPadding(0, pad / 2, 0, 0);
+        box.addView(indoorInfo);
+        android.widget.Button clearIndoor = new android.widget.Button(this);
+        clearIndoor.setText(R.string.clear_indoor);
+        clearIndoor.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setMessage(R.string.clear_indoor_confirm)
+                .setPositiveButton(R.string.clear_indoor, (d, w) -> {
+                    indoor.clear();
+                    indoorInfo.setText(getString(R.string.indoor_summary, indoor.summary()));
+                    Toast.makeText(this, R.string.indoor_cleared, Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton(R.string.cancel, null)
+                .show());
+        box.addView(clearIndoor);
         AlertDialog.Builder b = new AlertDialog.Builder(this)
                 .setTitle(R.string.settings_title)
                 .setView(box)

@@ -18,6 +18,14 @@ final class Scenarios {
         return new VirtualRoom(t).floor(-8, 6, 8, -16, 0f, glossy);
     }
 
+    /** Wall across the way at z = -3 with a doorway of the given width (centre x = 0); user starts at x = off. */
+    static VirtualRoom doorway(float width, float off) {
+        float h = width / 2;
+        return indoor("doorway " + Math.round(width * 100) + " cm", false)
+                .wall("wall left of door", -4, -3, -h, -3, 2.6f).wall("wall right of door", h, -3, 4, -3, 2.6f)
+                .box("door head", -h, 2.0f, -3.05f, h, 2.6f, -2.95f);
+    }
+
     static VirtualRoom outdoor(String t) {
         return new VirtualRoom(t).floor(-8, 3, 8, -22, 0f, false);
     }
@@ -473,6 +481,27 @@ final class Scenarios {
                 .to(0.8f, -7.5f).check(reaches(), noFall()));
 
         // =====================================================================  KNOWN LIMITS
+        // ---- doorways (found missing by the Indoor-mode test) ----
+        L.add(new Scenario("D01_door_90_centred", "Doorway", "Through a 90 cm doorway, walking down its middle",
+                doorway(0.90f, 0f)).straight(5).check(never("Stop"), quiet(0.15f)));
+        L.add(new Scenario("D02_door_90_off_12", "Doorway", "90 cm doorway, walking 12 cm off its middle",
+                doorway(0.90f, 0.12f)).walk(0.12f, 0, 0.12f, -5).check(never("Go right"), warnBy(0.3f)));
+        L.add(new Scenario("D03_door_80_centred", "Doorway", "Narrow 80 cm doorway, walking down its middle",
+                doorway(0.80f, 0f)).straight(5).check(never("Stop")));
+        s = new Scenario("D04_door_follow_off_25", "Doorway", "Follow the app through a 90 cm door from 25 cm off-line",
+                doorway(0.90f, 0f));
+        s.startX = 0.25f;
+        L.add(s.to(0.25f, -5.5f).check(reaches()));
+        L.add(new Scenario("D07_door_80_off_left_20", "Doorway", "80 cm doorway, walking 20 cm left of its middle: steer right",
+                doorway(0.80f, -0.2f)).walk(-0.2f, 0, -0.2f, -5).check(never("Go left")));
+        s = new Scenario("D05_door_follow_angled", "Doorway", "Follow the app through a 90 cm door, approaching at 20 degrees",
+                doorway(0.90f, 0f));
+        s.startYaw = 20f;
+        L.add(s.to(0, -5.5f).check(reaches()));
+        L.add(new Scenario("D06_door_closed_half", "Doorway", "Door half open (45 cm gap): must warn",
+                doorway(0.90f, 0f).box("door leaf", -0.45f, 0, -3.05f, 0.0f, 2.0f, -2.98f)).straight(4).frontAt(-2.95f)
+                .check(warnBy(0.8f), neverClearWithin(0.8f)));
+
         L.add(new Scenario("X01_head_height_branch", "Limit", "Tree branch at head height (1.55-1.85 m)",
                 outdoor("branch").slab("branch", -0.6f, -4.0f, 0.6f, -4.15f, 1.55f, 1.85f))
                 .straight(4).frontAt(-4f).check(warnBy(0.6f))

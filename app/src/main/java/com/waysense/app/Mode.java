@@ -8,7 +8,7 @@ enum Mode {
     WALK("Walk mode", "Obstacle and step warnings."),
     LOOK("Look mode", "Hold volume up to hear what is in front of you. Hold volume down to ask a question."),
     OUTDOOR("Outdoor mode", "Hold volume down and say where you want to go. Hold volume up to repeat the next turn."),
-    INDOOR("Indoor mode", "Indoor routes are not set up yet. This mode is coming in the next version.");
+    INDOOR("Indoor mode", "Hold volume down and say take me to, and a place. To record a new route, say start recording. Hold volume up for the next turn.");
 
     final String spoken;
     final String hint;

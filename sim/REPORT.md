@@ -110,3 +110,40 @@ The app's own guidance code (DepthObstacleFinder, OccupancyMap, PathPlanner, Bel
 - Lighting and texture effects beyond pixel loss.
 - Crowds.
 - The phone tilting while you breathe or turn your torso.
+
+## Indoor mode (v3.1) — virtual flat
+
+`sim/run.sh indoor 6`: 11 tests × 6 seeds. A helper records two routes (entrance → kitchen →
+bathroom, entrance → bedroom) with ARCore-like drift; a blind user who only hears the app
+(~0.9 s per sentence) and feels the belt is then guided. Strict: any body contact fails.
+
+| Test | Result |
+|---|---|
+| I01 same session, entrance → kitchen (90 cm door) | 6/6 |
+| I02 same session, entrance → bedroom past coffee table | 6/6 |
+| I03 same session, kitchen → bedroom (joins two routes) | 6/6 |
+| I04 new session, marker 1 → bathroom (12 m, 80 cm door) | 3/6 (2 ended 1.0–1.1 m short, 1 door-frame touch) |
+| I05 new session, marker 2 → bedroom | 4/6 |
+| I06 new session, "I am at the kitchen" (no marker) → bedroom | 2/6 (mostly arrived 1.2–1.3 m off) |
+| I07 chair left in the route after recording | 6/6 |
+| I08 starts facing the wrong way | 6/6 |
+| I09 strong veer (3°/s) → bathroom | 4/6 |
+| I10 bathroom → entrance (route walked in reverse) | 5/6 |
+| I11 no belt, voice only | 6/6 |
+| **Total** | **54/66 (82%)** |
+
+What the indoor test found and fixed in the app:
+- Re-planning joined a route on the other side of a wall (bedroom → bathroom path 2.7 m away).
+  Now it goes back along the user's own trail and only hops 1.2 m to a route.
+- "Turn right first" followed at once by "Turn right now" (double turn). Intro now covers it.
+- Turn-now timing ignored speech time: now said at 0.5 m + walking speed × 1 s before the turn.
+- Planner remembered the walking direction after the user turned round on the spot and steered
+  back into the room (wrong-way "Go left" at the bathroom door). A turn of >100° resets it.
+- At doorways the planner picked any clear way, so "Go right" took users past the door. In
+  Indoor mode the planner now prefers the recorded route's direction.
+- New: belt nudges (soft left/right pulse) keep the user on the route; speech only for turns and
+  big errors. Doorway scenarios D01–D07 added to the main suite (no doorway test existed).
+
+Limits: one marker sets heading to ~3°, so 12 m later the position can be ~1 m off; "I am at"
+depends on facing the same way as when the place was saved. Narrow (80 cm) doors approached at
+an angle still cause occasional frame touches — a cane would find them.

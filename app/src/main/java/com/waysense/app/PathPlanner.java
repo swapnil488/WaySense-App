@@ -27,6 +27,11 @@ final class PathPlanner {
     private static final float OFF_TRAVEL_PER_DEG = 0.03f;     // only beyond FREE_TURN_DEG off the walking direction
     private static final float FREE_TURN_DEG = 75f;            // corners (up to ~90 deg incl. the 70 deg max look) stay cheap
     private float travelX = Float.NaN, travelZ;                  // smoothed walking direction (world)
+    private volatile float goalX = Float.NaN, goalZ;             // Indoor route: where the way goes (world, unit)
+    private static final float GOAL_PER_DEG = 0.02f;            // ~0.9 m of score for 45 deg off the route
+
+    /** Indoor mode: prefer ways that follow the recorded route (NaN to clear). */
+    void setGoal(float x, float z) { goalX = x; goalZ = z; }
 
     static final class Plan {
         final float deg;              // chosen heading, + = right of where the user faces
@@ -78,7 +83,16 @@ final class PathPlanner {
             if (tn > 1e-3f) { travelX /= tn; travelZ /= tn; }
         }
         float travelDeg = (float) Math.toDegrees(Math.atan2(travelX * -fwdZ + travelZ * fwdX, travelX * fwdX + travelZ * fwdZ));
+        if (Math.abs(travelDeg) > 100f) {
+            // Turned round on the spot (Indoor test: leaving the bathroom, the old walking direction
+            // pointed back into it and the plan steered towards the wall). Facing a new way is meant.
+            travelX = fwdX; travelZ = fwdZ; travelDeg = 0f;
+            routeWorldX = Float.NaN; keepDeg = 0f;
+        }
 
+        float gx = goalX, gz = goalZ;
+        float goalDeg = Float.isNaN(gx) ? Float.NaN
+                : (float) Math.toDegrees(Math.atan2(gx * -fwdZ + gz * fwdX, gx * fwdX + gz * fwdZ));
         int best = -1;
         float bestScore = -1e9f;
         for (int k = 0; k < n; k++) {
@@ -88,6 +102,7 @@ final class PathPlanner {
             // equal ways: go round the obstacle on its open side (virtual-room test 07: a chair
             // left of centre got "go left" because the left was simply checked first)
             if (sideHint != 0 && deg != 0 && Math.signum(deg) == sideHint) s += SIDE_HINT_M;
+            if (!Float.isNaN(goalDeg)) s -= GOAL_PER_DEG * Math.max(0f, Math.abs(deg - goalDeg) - 10f);
             if (s > bestScore) { bestScore = s; best = k; }
         }
         float bestDeg = -MAX_DEG + best * STEP_DEG;
@@ -98,6 +113,7 @@ final class PathPlanner {
             kk = Math.max(0, Math.min(n - 1, kk));
             float keepScore = Math.min(clear[kk], CLEAR_CAP_M) - STRAIGHT_BONUS_PER_DEG * Math.abs(keepDeg)
                     - OFF_TRAVEL_PER_DEG * Math.max(0f, Math.abs(keepDeg - travelDeg) - FREE_TURN_DEG);
+            if (!Float.isNaN(goalDeg)) keepScore -= GOAL_PER_DEG * Math.max(0f, Math.abs(keepDeg - goalDeg) - 10f);
             if (keepScore >= bestScore - KEEP_ROUTE_M && clear[kk] >= 1.0f) {
                 best = kk;
                 bestDeg = -MAX_DEG + kk * STEP_DEG;
