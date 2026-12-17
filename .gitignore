@@ -13,3 +13,4 @@ build_log.txt
 # Firebase config holds project keys; the repo is public
 app/src/main/assets/google-services.json
 app/google-services.json
+app/src/main/assets/appcheck_debug_token.txt

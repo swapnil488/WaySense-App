@@ -62,7 +62,8 @@ final class FirebaseSetup {
                     .setGcmSenderId(project.optString("project_number"))
                     .setStorageBucket(project.optString("storage_bucket"))
                     .build();
-            FirebaseApp.initializeApp(ctx, options);
+            FirebaseApp app = FirebaseApp.initializeApp(ctx, options);
+            seedDebugToken(ctx, app);
             // App Check (Firebase enforces it for AI Logic by default). This sideloaded build uses
             // the debug provider: its token has to be added once in the Firebase console.
             FirebaseAppCheck.getInstance().installAppCheckProviderFactory(DebugAppCheckProviderFactory.getInstance());
@@ -75,6 +76,24 @@ final class FirebaseSetup {
             Log.e(TAG, "Firebase setup failed", e);
             problem = "Firebase setup failed: " + e.getMessage();
             return false;
+        }
+    }
+
+    /**
+     * The debug token registered in the Firebase console ships in assets/appcheck_debug_token.txt
+     * (gitignored). The App Check debug provider keeps its secret in its own preferences; putting
+     * ours there first means nobody has to copy a token off the phone.
+     */
+    private static void seedDebugToken(Context ctx, FirebaseApp app) {
+        try (InputStream in = ctx.getAssets().open("appcheck_debug_token.txt")) {
+            byte[] b = new byte[64];
+            int n = in.read(b);
+            String token = n > 0 ? new String(b, 0, n, StandardCharsets.UTF_8).trim() : "";
+            if (!UUID.matcher(token).matches()) return;
+            ctx.getSharedPreferences("com.google.firebase.appcheck.debug.store." + app.getPersistenceKey(), Context.MODE_PRIVATE)
+                    .edit().putString("com.google.firebase.appcheck.debug.DEBUG_SECRET", token).apply();
+        } catch (Exception ignored) {
+            // no token file: the debug provider makes its own (shown in WaySense settings)
         }
     }
 
