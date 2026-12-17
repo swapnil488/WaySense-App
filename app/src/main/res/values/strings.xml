@@ -75,4 +75,15 @@
     <string name="battery_low_spoken">Phone battery low, %1$d percent</string>
     <string name="under_a_metre">, under one metre</string>
     <string name="about_metres">, about %1$.1f metres</string>
+    <string name="mode_chip">%1$s · vol ▲▼</string>
+    <string name="settings_title">WaySense settings</string>
+    <string name="settings_info">Look mode (Gemini online): %1$s\n\nApp Check debug token (add it in Firebase console → App Check → Apps → Manage debug tokens):\n%2$s\n\nGoogle Maps key for Outdoor mode (Routes API):</string>
+    <string name="gemini_ready">ready</string>
+    <string name="token_none">not created yet: open Look mode once with internet, then come back</string>
+    <string name="maps_key_hint">Paste the Google Maps API key</string>
+    <string name="save">Save</string>
+    <string name="cancel">Cancel</string>
+    <string name="saved">Saved</string>
+    <string name="copy_token">Copy token</string>
+    <string name="copied">Copied</string>
 </resources>

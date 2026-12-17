@@ -7,8 +7,18 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.Matrix;
+import android.media.AudioManager;
+import android.media.ToneGenerator;
+import android.text.InputType;
+import android.view.KeyEvent;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.Toast;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.opengl.GLES20;
@@ -28,6 +38,7 @@ import android.widget.TextView;
 
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.ContextCompat;
 
@@ -37,7 +48,10 @@ import com.google.ar.core.Frame;
 import com.google.ar.core.Session;
 
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -109,6 +123,22 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
     private long lastPulseAt;
     private long lastFloorUnseenWarning;
 
+    // ---- modes (volume up / down) ----
+    private static final long LONG_PRESS_MS = 700;
+    private static final String PREF_MAPS_KEY = "maps_key";
+    private volatile Mode mode = Mode.WALK;
+    private final EnumSet<Mode> hintGiven = EnumSet.noneOf(Mode.class);
+    private final boolean[] keyLong = new boolean[2];
+    private final Runnable[] longPress = { () -> onVolumeHold(true), () -> onVolumeHold(false) };
+    private TextView modeChip;
+    private VoiceInput voiceInput;
+    private SceneDescriber describer;
+    private OutdoorNavigator navigator;
+    private ToneGenerator tone;
+    /** Look mode: the next analysed camera frame is handed here (upright, downscaled). */
+    private final AtomicReference<java.util.function.Consumer<Bitmap>> pendingShot = new AtomicReference<>();
+    private ActivityResultLauncher<String> locationLauncher, micLauncher;
+
     private ActivityResultLauncher<String[]> permissionLauncher;
     private ActivityResultLauncher<Intent> enableBtLauncher;
 
@@ -141,6 +171,18 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         speaker = new Speaker(this);
         ble = new BleLink(this, this);
         tiltSensor = new TiltSensor(this);
+        voiceInput = new VoiceInput(this);
+        describer = new SceneDescriber(this);
+        navigator = new OutdoorNavigator(this, (text, important) -> {
+            if (important) speaker.urgent(text); else speaker.say(text);
+        });
+        navigator.setApiKey(getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_MAPS_KEY, ""));
+        try { tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 70); } catch (RuntimeException e) { tone = null; }
+        analysisExecutor.execute(() -> FirebaseSetup.init(this));
+        modeChip = findViewById(R.id.mode_chip);
+        modeChip.setOnClickListener(v -> setMode(mode.next(), true));       // for a sighted helper
+        modeChip.setOnLongClickListener(v -> { showSettings(); return true; });
+        renderMode();
 
         guideButton.setOnClickListener(v -> setGuiding(!guiding));
         voiceButton.setOnClickListener(v -> {
@@ -165,6 +207,13 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
                 new ActivityResultContracts.RequestMultiplePermissions(), r -> onPermissionsResult());
         enableBtLauncher = registerForActivityResult(
                 new ActivityResultContracts.StartActivityForResult(), r -> ble.start());
+        micLauncher = registerForActivityResult(new ActivityResultContracts.RequestPermission(), ok -> {
+            if (ok) speaker.now("Microphone on. Hold volume down again and speak.");
+        });
+        locationLauncher = registerForActivityResult(new ActivityResultContracts.RequestPermission(), ok -> {
+            if (ok && mode == Mode.OUTDOOR) navigator.startSensors();
+            else if (!ok) speaker.now("Outdoor mode needs location permission.");
+        });
 
         analysisExecutor.execute(() -> {
             try {
@@ -183,6 +232,7 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
     private String[] neededPermissions() {
         List<String> p = new ArrayList<>();
         p.add(Manifest.permission.CAMERA);
+        p.add(Manifest.permission.RECORD_AUDIO);                  // voice questions and destinations
         if (Build.VERSION.SDK_INT >= 31) {
             p.add(Manifest.permission.BLUETOOTH_SCAN);
             p.add(Manifest.permission.BLUETOOTH_CONNECT);
@@ -235,6 +285,7 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
     protected void onResume() {
         super.onResume();
         startArIfPossible();
+        if (mode == Mode.OUTDOOR && granted(Manifest.permission.ACCESS_FINE_LOCATION)) navigator.startSensors();
     }
 
     private void startArIfPossible() {
@@ -280,6 +331,9 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
     protected void onPause() {
         super.onPause();
         tiltSensor.stop();
+        navigator.stopSensors();
+        voiceInput.cancel();
+        speaker.hold(false);
         if (session != null && arRunning) {
             surfaceView.onPause();
             session.pause();
@@ -353,6 +407,11 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
             YoloDetector det = detector;
             if (!guiding || det == null) return;
             frameBitmap = yuv.toBitmap(fd, frameBitmap);
+            java.util.function.Consumer<Bitmap> shot = pendingShot.getAndSet(null);
+            if (shot != null) {
+                Bitmap upright = uprightCopy(frameBitmap, fd.rotation, 1024);
+                main.post(() -> shot.accept(upright));
+            }
             List<Detection> all = det.detect(frameBitmap, fd.rotation).detections;
             List<Detection> detections = new ArrayList<>();
             for (Detection d : all) if (!d.isOwnBody()) detections.add(d);
@@ -406,7 +465,9 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
                 decisionText.setTextColor(advice.urgent ? Color.rgb(255, 82, 82) : Color.WHITE);
                 depthText.setText(getString(R.string.depth_line, getString(depthState),
                         getString(floorFound ? R.string.floor_found : R.string.floor_assumed)));
-                if (advice.speak != null) speaker.announce(advice.speak, advice.urgent || advice.dropOff);
+                // Look mode keeps quiet except for danger; the description is what the user wants to hear.
+                boolean danger = advice.urgent || advice.dropOff;
+                if (advice.speak != null && (mode != Mode.LOOK || danger)) speaker.announce(advice.speak, danger);
                 if (haptic != null) ble.send(haptic);
             });
         } catch (Exception e) {
@@ -648,6 +709,10 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         main.removeCallbacksAndMessages(null);
         ble.stop();
         speaker.shutdown();
+        voiceInput.destroy();
+        describer.close();
+        navigator.shutdown();
+        if (tone != null) tone.release();
         if (session != null) {
             session.close();
             session = null;
@@ -659,6 +724,202 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         });
         analysisExecutor.shutdown();
         super.onDestroy();
+    }
+
+    // ---------------- modes & volume keys ----------------
+
+    /**
+     * Volume up = next mode, volume down = previous mode (short press). Holding a key ~0.7 s does
+     * the mode's action instead: hold up = describe / repeat / status, hold down = speak.
+     * (Don't hold both together: that is Android's accessibility shortcut.)
+     */
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent e) {
+        int code = e.getKeyCode();
+        if (code != KeyEvent.KEYCODE_VOLUME_UP && code != KeyEvent.KEYCODE_VOLUME_DOWN) return super.dispatchKeyEvent(e);
+        int k = code == KeyEvent.KEYCODE_VOLUME_UP ? 0 : 1;
+        if (e.getAction() == KeyEvent.ACTION_DOWN) {
+            if (e.getRepeatCount() == 0) {
+                keyLong[k] = false;
+                main.removeCallbacks(longPress[k]);
+                main.postDelayed(longPress[k], LONG_PRESS_MS);
+            }
+        } else if (e.getAction() == KeyEvent.ACTION_UP) {
+            main.removeCallbacks(longPress[k]);
+            if (!keyLong[k]) setMode(k == 0 ? mode.next() : mode.previous(), true);
+        }
+        return true;                                   // never change the volume
+    }
+
+    private void onVolumeHold(boolean up) {
+        keyLong[up ? 0 : 1] = true;
+        if (up) modeAction(); else listenForVoice();
+    }
+
+    private void setMode(Mode m, boolean announce) {
+        Mode old = mode;
+        mode = m;
+        renderMode();
+        if (old == Mode.OUTDOOR && m != Mode.OUTDOOR) navigator.stopSensors();
+        if (m == Mode.OUTDOOR) {
+            if (granted(Manifest.permission.ACCESS_FINE_LOCATION)) navigator.startSensors();
+            else locationLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION);
+        }
+        if (m == Mode.LOOK) describer.prepare(new SceneDescriber.Callback() {
+            @Override public void onAnswer(String text) { speaker.say(text); }
+            @Override public void onFailed(String why) { }
+        });
+        if (!guiding && m != Mode.INDOOR) setGuiding(true);
+        if (announce) {
+            boolean first = hintGiven.add(m);
+            speaker.now(first || m == Mode.INDOOR ? m.spoken + ". " + m.hint : m.spoken + ".");
+            if (ble.isConnected()) ble.send(Protocol.vibrate(60, 60, 60, 80));   // tap: mode changed
+        }
+    }
+
+    private void renderMode() {
+        modeChip.setText(getString(R.string.mode_chip, mode.spoken));
+    }
+
+    /** Hold volume up. */
+    private void modeAction() {
+        switch (mode) {
+            case WALK:
+                speaker.now(decisionText.getText() + ". " + beltText.getText().toString().replace("● ", "") + ".");
+                break;
+            case LOOK:
+                speaker.now("Looking.");
+                takeSnapshot(img -> describer.describe(img, answerToSpeech()));
+                break;
+            case OUTDOOR:
+                navigator.repeat();
+                break;
+            case INDOOR:
+                speaker.now(Mode.INDOOR.hint);
+                break;
+        }
+    }
+
+    /** Hold volume down: listen for one phrase, then act on it for the current mode. */
+    private void listenForVoice() {
+        if (!granted(Manifest.permission.RECORD_AUDIO)) {
+            speaker.now("WaySense needs microphone permission for voice.");
+            micLauncher.launch(Manifest.permission.RECORD_AUDIO);
+            return;
+        }
+        if (voiceInput.isListening()) return;
+        speaker.hold(true);
+        if (tone != null) tone.startTone(ToneGenerator.TONE_PROP_BEEP, 150);
+        main.postDelayed(() -> voiceInput.listen(new VoiceInput.Callback() {
+            @Override public void onText(String text) {
+                speaker.hold(false);
+                onVoice(text);
+            }
+            @Override public void onFailed(String why) {
+                speaker.hold(false);
+                speaker.now(why);
+            }
+        }), 250);
+    }
+
+    private void onVoice(String raw) {
+        String text = raw.trim();
+        String lower = text.toLowerCase(Locale.ROOT);
+        String place = stripPrefix(lower, text, "take me to", "navigate to", "go to", "directions to", "how do i get to");
+        if (place != null && !place.isEmpty() && mode != Mode.LOOK) {      // works from any mode except Look
+            if (mode != Mode.OUTDOOR) setMode(Mode.OUTDOOR, false);
+            speaker.now("Finding a route to " + place + ".");
+            navigator.routeTo(place);
+            return;
+        }
+        if (lower.equals("stop") || lower.startsWith("cancel")) {
+            navigator.cancelRoute();
+            speaker.now("Route cancelled.");
+            return;
+        }
+        switch (mode) {
+            case LOOK:
+                speaker.now("Let me look.");
+                takeSnapshot(img -> describer.ask(img, text, answerToSpeech()));
+                break;
+            case OUTDOOR:
+                speaker.now("Finding a route to " + text + ".");
+                navigator.routeTo(text);
+                break;
+            default:
+                if (lower.contains("front") || lower.contains("describe") || lower.contains("what is") || lower.contains("what's")) {
+                    speaker.now("Looking.");
+                    takeSnapshot(img -> describer.ask(img, text, answerToSpeech()));
+                } else {
+                    speaker.now("Say take me to, and a place. Or ask what is in front of me.");
+                }
+        }
+    }
+
+    private static String stripPrefix(String lower, String original, String... prefixes) {
+        for (String p : prefixes) if (lower.startsWith(p)) return original.substring(p.length()).trim();
+        return null;
+    }
+
+    private SceneDescriber.Callback answerToSpeech() {
+        return new SceneDescriber.Callback() {
+            @Override public void onAnswer(String text) { speaker.now(text); }
+            @Override public void onFailed(String why) { speaker.now(why); }
+        };
+    }
+
+    /** Next camera frame, upright. Starts guiding if it was paused (frames only flow while guiding). */
+    private void takeSnapshot(java.util.function.Consumer<Bitmap> use) {
+        if (!guiding) setGuiding(true);
+        pendingShot.set(use);
+        main.postDelayed(() -> {
+            if (pendingShot.compareAndSet(use, null)) speaker.now("The camera isn't ready yet.");
+        }, 4000);
+    }
+
+    private static Bitmap uprightCopy(Bitmap src, int rotation, int maxSide) {
+        Matrix m = new Matrix();
+        float scale = Math.min(1f, maxSide / (float) Math.max(src.getWidth(), src.getHeight()));
+        m.postScale(scale, scale);
+        m.postRotate(rotation);
+        return Bitmap.createBitmap(src, 0, 0, src.getWidth(), src.getHeight(), m, true);
+    }
+
+    /** Long-press the mode label: Google Maps key, Gemini (Firebase) status, App Check token. */
+    private void showSettings() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = Math.round(20 * getResources().getDisplayMetrics().density);
+        box.setPadding(pad, pad / 2, pad, 0);
+        TextView info = new TextView(this);
+        boolean fb = FirebaseSetup.init(this);
+        String token = fb ? FirebaseSetup.debugToken(this) : null;
+        info.setText(getString(R.string.settings_info,
+                fb ? getString(R.string.gemini_ready) : FirebaseSetup.problem(),
+                token == null ? getString(R.string.token_none) : token));
+        info.setTextIsSelectable(true);
+        EditText key = new EditText(this);
+        key.setHint(R.string.maps_key_hint);
+        key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        key.setText(getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_MAPS_KEY, ""));
+        box.addView(info);
+        box.addView(key);
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+                .setTitle(R.string.settings_title)
+                .setView(box)
+                .setPositiveButton(R.string.save, (d, w) -> {
+                    String k = key.getText().toString().trim();
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_MAPS_KEY, k).apply();
+                    navigator.setApiKey(k);
+                    Toast.makeText(this, R.string.saved, Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton(R.string.cancel, null);
+        if (token != null) b.setNeutralButton(R.string.copy_token, (d, w) -> {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(ClipData.newPlainText("App Check debug token", token));
+            Toast.makeText(this, R.string.copied, Toast.LENGTH_SHORT).show();
+        });
+        b.show();
     }
 
     private static final String PREFS = "waysense";

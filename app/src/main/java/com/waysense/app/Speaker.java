@@ -30,6 +30,7 @@ final class Speaker implements TextToSpeech.OnInitListener {
     private final Handler main = new Handler(Looper.getMainLooper());
     private boolean ready;
     private boolean muted;
+    private boolean held;                                // microphone is listening: say nothing
 
     private boolean speaking;
     private boolean speakingDanger;
@@ -124,6 +125,35 @@ final class Speaker implements TextToSpeech.OnInitListener {
         inform(text);
     }
 
+    /**
+     * Mode switches and answers the user asked for: replace anything queued, cut off ordinary
+     * speech (not danger) and say this next.
+     */
+    void now(String text) {
+        if (muted) return;
+        guidance = null;
+        notices.clear();
+        important.clear();
+        important.add(text);
+        if (speaking && !speakingDanger && ready) {
+            tts.stop();
+            speaking = false;
+            freeAt = 0;
+        }
+        next();
+    }
+
+    /** While the microphone listens nothing is spoken (it would hear itself); queued speech waits. */
+    void hold(boolean on) {
+        held = on;
+        if (on && ready) {
+            tts.stop();
+            speaking = false;
+            guidance = null;
+        }
+        if (!on) next();
+    }
+
     /** Button feedback and the like: queued after guidance. */
     void inform(String text) {
         if (muted) return;
@@ -149,7 +179,7 @@ final class Speaker implements TextToSpeech.OnInitListener {
     }
 
     private void next() {
-        if (!ready || muted || speaking) return;
+        if (!ready || muted || speaking || held) return;
         long now = System.currentTimeMillis();
         if (now < freeAt) {
             main.removeCallbacks(nextRunnable);

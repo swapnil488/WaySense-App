@@ -3,11 +3,21 @@ agp = "9.5.2"
 appcompat = "1.7.0"
 arcore = "1.44.0"
 onnxruntime = "1.22.0"
+firebaseBom = "35.2.0"
+guava = "33.3.1-android"
+reactiveStreams = "1.0.4"
+mlkitImageDescription = "1.0.0-beta2"
 
 [libraries]
 appcompat = { group = "androidx.appcompat", name = "appcompat", version.ref = "appcompat" }
 arcore = { group = "com.google.ar", name = "core", version.ref = "arcore" }
 onnxruntime-android = { group = "com.microsoft.onnxruntime", name = "onnxruntime-android", version.ref = "onnxruntime" }
+firebase-bom = { group = "com.google.firebase", name = "firebase-bom", version.ref = "firebaseBom" }
+firebase-ai = { group = "com.google.firebase", name = "firebase-ai" }
+firebase-appcheck-debug = { group = "com.google.firebase", name = "firebase-appcheck-debug" }
+guava = { group = "com.google.guava", name = "guava", version.ref = "guava" }
+reactive-streams = { group = "org.reactivestreams", name = "reactive-streams", version.ref = "reactiveStreams" }
+mlkit-image-description = { group = "com.google.mlkit", name = "genai-image-description", version.ref = "mlkitImageDescription" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

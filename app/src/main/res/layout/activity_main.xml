@@ -37,6 +37,22 @@
             android:textColor="#FFFFFF"
             android:textSize="12sp" />
 
+        <TextView
+            android:id="@+id/mode_chip"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom|center_horizontal"
+            android:layout_marginBottom="34dp"
+            android:accessibilityLiveRegion="polite"
+            android:background="@drawable/bg_chip"
+            android:paddingStart="16dp"
+            android:paddingTop="7dp"
+            android:paddingEnd="16dp"
+            android:paddingBottom="7dp"
+            android:textColor="#FFFFFF"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
         <com.waysense.app.MiniMapView
             android:id="@+id/minimap"
             android:layout_width="124dp"
