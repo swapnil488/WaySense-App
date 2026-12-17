@@ -176,7 +176,9 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         navigator = new OutdoorNavigator(this, (text, important) -> {
             if (important) speaker.urgent(text); else speaker.say(text);
         });
-        navigator.setApiKey(getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_MAPS_KEY, ""));
+        String mapsKey = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_MAPS_KEY, "");
+        if (mapsKey.isEmpty()) mapsKey = assetText("maps_api_key.txt");   // built in on the PC, not in Git
+        navigator.setApiKey(mapsKey);
         try { tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 70); } catch (RuntimeException e) { tone = null; }
         analysisExecutor.execute(() -> FirebaseSetup.init(this));
         modeChip = findViewById(R.id.mode_chip);
@@ -901,7 +903,8 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         EditText key = new EditText(this);
         key.setHint(R.string.maps_key_hint);
         key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
-        key.setText(getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_MAPS_KEY, ""));
+        String savedKey = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_MAPS_KEY, "");
+        key.setText(savedKey.isEmpty() ? assetText("maps_api_key.txt") : savedKey);
         box.addView(info);
         box.addView(key);
         AlertDialog.Builder b = new AlertDialog.Builder(this)
@@ -920,6 +923,16 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
             Toast.makeText(this, R.string.copied, Toast.LENGTH_SHORT).show();
         });
         b.show();
+    }
+
+    private String assetText(String name) {
+        try (java.io.InputStream in = getAssets().open(name)) {
+            byte[] b = new byte[256];
+            int n = in.read(b);
+            return n > 0 ? new String(b, 0, n, java.nio.charset.StandardCharsets.UTF_8).trim() : "";
+        } catch (java.io.IOException e) {
+            return "";
+        }
     }
 
     private static final String PREFS = "waysense";

@@ -213,7 +213,8 @@ final class OutdoorNavigator implements LocationListener, SensorEventListener {
                         JSONObject s = st.getJSONObject(i);
                         Step step = new Step();
                         JSONObject ni = s.optJSONObject("navigationInstruction");
-                        step.instruction = ni == null ? "Continue" : ni.optString("instructions", "Continue").replace('\n', ' ');
+                        // first line only: Google adds landmark lines ("Pass by ...") that make speech too long
+                        step.instruction = ni == null ? "Continue" : ni.optString("instructions", "Continue").split("\n")[0].trim();
                         step.maneuver = ni == null ? "" : ni.optString("maneuver", "");
                         step.distanceM = s.optInt("distanceMeters");
                         JSONObject pl = s.optJSONObject("polyline");

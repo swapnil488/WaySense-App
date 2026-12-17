@@ -14,3 +14,4 @@ build_log.txt
 app/src/main/assets/google-services.json
 app/google-services.json
 app/src/main/assets/appcheck_debug_token.txt
+app/src/main/assets/maps_api_key.txt
