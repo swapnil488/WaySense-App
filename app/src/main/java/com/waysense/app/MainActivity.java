@@ -927,8 +927,12 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         }
         if (voiceInput.isListening()) return;
         speaker.hold(true);
-        if (tone != null) tone.startTone(ToneGenerator.TONE_PROP_BEEP, 150);
-        main.postDelayed(() -> voiceInput.listen(new VoiceInput.Callback() {
+        voiceInput.listen(new VoiceInput.Callback() {
+            @Override public void onReady(boolean earbuds) {
+                // with the earbud mic on, normal media audio is paused: beep on the call stream instead
+                ToneGenerator t = earbuds ? callTone() : tone;
+                if (t != null) t.startTone(ToneGenerator.TONE_PROP_BEEP, 150);
+            }
             @Override public void onText(String text) {
                 speaker.hold(false);
                 onVoice(text);
@@ -937,7 +941,16 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
                 speaker.hold(false);
                 speaker.now(why);
             }
-        }), 250);
+        });
+    }
+
+    private ToneGenerator callBeep;
+
+    private ToneGenerator callTone() {
+        if (callBeep == null) {
+            try { callBeep = new ToneGenerator(AudioManager.STREAM_VOICE_CALL, 80); } catch (RuntimeException e) { return tone; }
+        }
+        return callBeep;
     }
 
     private void onVoice(String raw) {
