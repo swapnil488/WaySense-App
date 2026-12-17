@@ -17,6 +17,7 @@ import android.media.AudioManager;
 import android.media.ToneGenerator;
 import android.text.InputType;
 import android.view.KeyEvent;
+import android.view.View;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.Toast;
@@ -181,6 +182,7 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         tiltSensor = new TiltSensor(this);
         voiceInput = new VoiceInput(this);
         describer = new SceneDescriber(this);
+        describer.setApiKey(assetText("gemini_api_key.txt"));               // free-tier key, on the PC only, not in Git
         navigator = new OutdoorNavigator(this, (text, important) -> {
             if (important) speaker.urgent(text); else speaker.say(text);
         });
@@ -457,6 +459,7 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
                 Bitmap upright = uprightCopy(frameBitmap, fd.rotation, 1024);
                 main.post(() -> shot.accept(upright));
             }
+            if (mode == Mode.LOOK) return;         // Look mode: camera only for pictures, no obstacle detection
             List<Detection> all = det.detect(frameBitmap, fd.rotation).detections;
             List<Detection> detections = new ArrayList<>();
             for (Detection d : all) if (!d.isOwnBody()) detections.add(d);
@@ -512,7 +515,7 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
                     : fd.tracking ? R.string.depth_warming : R.string.depth_move;
             final boolean floorFound = !Float.isNaN(fd.floorY);
             runOnUiThread(() -> {
-                if (!guiding) return;
+                if (!guiding || mode == Mode.LOOK) return;   // switched to Look while this frame was analysed
                 // Lane turns red only for something actually in the way, not for a gentle "bear".
                 overlay.setResults(detections, scene, mapping,
                         advice.action != NavigationAdvisor.Action.CLEAR && !advice.gentle);
@@ -522,9 +525,8 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
                 decisionText.setTextColor(advice.urgent ? Color.rgb(255, 82, 82) : Color.WHITE);
                 depthText.setText(getString(R.string.depth_line, getString(depthState),
                         getString(floorFound ? R.string.floor_found : R.string.floor_assumed)));
-                // Look mode keeps quiet except for danger; the description is what the user wants to hear.
                 boolean danger = advice.urgent || advice.dropOff;
-                if (advice.speak != null && (mode != Mode.LOOK || danger)) speaker.announce(advice.speak, danger);
+                if (advice.speak != null) speaker.announce(advice.speak, danger);
                 if (haptic != null) ble.send(haptic);
             });
         } catch (Exception e) {
@@ -691,7 +693,7 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         // Drop-off speech comes from the advisor (it includes the belt's drop flag), not from here.
         if ((rising & Protocol.FLAG_SENSOR_FAULT) != 0) speaker.say(getString(R.string.sensor_fault_spoken));
         if ((rising & Protocol.FLAG_DRIVER_MISSING) != 0) speaker.say(getString(R.string.motor_fault_spoken));
-        if ((rising & Protocol.FLAG_FWD_BLOCKED) != 0) speaker.say(getString(R.string.fwd_blocked_spoken));
+        if ((rising & Protocol.FLAG_FWD_BLOCKED) != 0 && mode != Mode.LOOK) speaker.say(getString(R.string.fwd_blocked_spoken));
         long now = System.currentTimeMillis();
         if (s.has(Protocol.FLAG_FLOOR_UNSEEN) && now - lastFloorUnseenWarning > 60_000) {
             lastFloorUnseenWarning = now;
@@ -830,6 +832,8 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
             if (granted(Manifest.permission.ACCESS_FINE_LOCATION)) navigator.startSensors();
             else locationLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION);
         }
+        if (m == Mode.LOOK || old == Mode.LOOK) showLookState(m == Mode.LOOK);
+        if (old == Mode.LOOK && m != Mode.LOOK) planner.reset();      // the old plan is stale after pointing around
         if (m == Mode.LOOK) describer.prepare(new SceneDescriber.Callback() {
             @Override public void onAnswer(String text) { speaker.say(text); }
             @Override public void onFailed(String why) { }
@@ -837,9 +841,22 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         if (!guiding) setGuiding(true);
         if (announce) {
             boolean first = hintGiven.add(m);
-            String extra = m == Mode.INDOOR && !first ? " " + indoor.status() : "";
+            String extra = m == Mode.INDOOR && !first ? " " + indoor.status()
+                    : m == Mode.LOOK && !first ? " Obstacle warnings off." : "";
             speaker.now(first ? m.spoken + ". " + m.hint : m.spoken + "." + extra);
             if (ble.isConnected()) ble.send(Protocol.vibrate(60, 60, 60, 80));   // tap: mode changed
+        }
+    }
+
+    /** Look mode switches obstacle detection off: clear the warnings on screen. */
+    private void showLookState(boolean look) {
+        int v = look ? View.INVISIBLE : View.VISIBLE;
+        overlay.setVisibility(v);
+        miniMap.setVisibility(v);
+        if (look) {
+            direction.setKind(DirectionView.Kind.PAUSED);
+            decisionText.setTextColor(Color.WHITE);
+            decisionText.setText(R.string.look_no_obstacles);
         }
     }
 
@@ -967,7 +984,9 @@ public class MainActivity extends AppCompatActivity implements BleLink.Listener,
         boolean fb = FirebaseSetup.init(this);
         String token = fb ? FirebaseSetup.debugToken(this) : null;
         info.setText(getString(R.string.settings_info,
-                fb ? getString(R.string.gemini_ready) : FirebaseSetup.problem(),
+                (fb ? getString(R.string.gemini_ready) : FirebaseSetup.problem())
+                        + (SceneDescriber.lastError.isEmpty() ? "" : "\nLast Gemini error: "
+                        + SceneDescriber.lastError.substring(0, Math.min(300, SceneDescriber.lastError.length()))),
                 token == null ? getString(R.string.token_none) : token));
         info.setTextIsSelectable(true);
         EditText key = new EditText(this);

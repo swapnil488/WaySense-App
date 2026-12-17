@@ -6,7 +6,7 @@ package com.waysense.app;
  */
 enum Mode {
     WALK("Walk mode", "Obstacle and step warnings."),
-    LOOK("Look mode", "Hold volume up to hear what is in front of you. Hold volume down to ask a question."),
+    LOOK("Look mode", "Obstacle warnings are off. Hold volume up to hear what is in front of you. Hold volume down to ask a question."),
     OUTDOOR("Outdoor mode", "Hold volume down and say where you want to go. Hold volume up to repeat the next turn."),
     INDOOR("Indoor mode", "Hold volume down and say take me to, and a place. To record a new route, say start recording. Hold volume up for the next turn.");
 

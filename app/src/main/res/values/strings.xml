@@ -90,4 +90,5 @@
     <string name="clear_indoor">Clear indoor map</string>
     <string name="clear_indoor_confirm">Delete all recorded indoor routes, places and markers? This can\'t be undone.</string>
     <string name="indoor_cleared">Indoor map cleared</string>
+    <string name="look_no_obstacles">Look mode: obstacle detection off</string>
 </resources>
