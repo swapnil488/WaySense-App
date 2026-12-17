@@ -147,3 +147,6 @@ What the indoor test found and fixed in the app:
 Limits: one marker sets heading to ~3°, so 12 m later the position can be ~1 m off; "I am at"
 depends on facing the same way as when the place was saved. Narrow (80 cm) doors approached at
 an angle still cause occasional frame touches — a cane would find them.
+
+Robustness sweep after the v3.1 planner changes (83 scenarios × 36 variants): 2935/2988 walks
+pass (98.2%; v3.0 was 98.1% on 76 scenarios). All seven doorway scenarios 36/36.
