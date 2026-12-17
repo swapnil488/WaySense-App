@@ -10,6 +10,9 @@ NavigationAdvisor) on fake ARCore depth frames from virtual rooms, on a plain JV
     sim/run.sh indoor 6             # Indoor mode in a virtual flat, 6 seeds per test
     sim/run.sh indoor 3 I04         # one Indoor test
     java -cp build/sim-classes com.waysense.app.FloorTest   # office: 2 floors, 40 rooms, lift hand-off
+    java -cp build/sim-classes com.waysense.app.IndoorSim video build/indoor-vid 6 \
+        && python3 sim/make_indoor_video.py build/indoor-vid indoor.mp4   # Indoor mode video
+    sim/run.sh build/door-vid D0 frames && python3 sim/make_video.py build/door-vid doors.mp4
 
 **Indoor mode test** (IndoorSim.java): a sighted helper records two routes through a virtual flat
 (entrance, living room, kitchen, bathroom, bedroom; 90 cm and 80 cm doorways, sofa, coffee table,

@@ -228,6 +228,9 @@ public final class IndoorSim {
         }
     }
 
+    /** When set, guide() writes a video record (depth frames, per-frame CSV, meta) into this folder. */
+    static java.io.File recordDir;
+
     static Outcome guide(Test T, IndoorMap recorded, long seed, boolean verbose) {
         MemStore store = new MemStore();
         store.saved = new ArrayList<>(List.of(copy(recorded)));
@@ -253,6 +256,30 @@ public final class IndoorSim {
 
         Outcome o = new Outcome();
         float x = T.sx, z = T.sz, yaw = T.syaw;
+        java.io.PrintWriter csv = null, meta = null;
+        if (recordDir != null) {
+            new java.io.File(recordDir, "d").mkdirs();
+            try {
+                csv = new java.io.PrintWriter(new java.io.File(recordDir, "frames.csv"));
+                csv.println("f,t,x,z,yaw,action,obstacle,nudge,localised,route");
+                meta = new java.io.PrintWriter(new java.io.File(recordDir, "meta.txt"));
+                for (VirtualRoom.Shape sh : room.shapes)
+                    meta.printf(Locale.US, "SHAPE %s|%.3f|%.3f|%.2f|%.2f%n", sh.describe(0), sh.vx, sh.vz, sh.t0, sh.dur);
+                for (IndoorMap.Place pl : recorded.places) meta.printf(Locale.US, "PLACE %s|%.2f|%.2f%n", pl.name, pl.x, pl.z);
+                for (List<float[]> pa : recorded.paths) {
+                    StringBuilder b = new StringBuilder("PATH");
+                    for (float[] v : pa) b.append(String.format(Locale.US, " %.2f %.2f", v[0], v[1]));
+                    meta.println(b);
+                }
+                for (int k = 0; k < MARKERS.length; k++)
+                    meta.printf(Locale.US, "MARKER %d %.2f %.2f %.2f %.2f%n", k + 1, MARKERS[k][0], MARKERS[k][1], MARKERS[k][3], MARKERS[k][4]);
+                float[] gp = place(T.goal);
+                meta.printf(Locale.US, "GOAL %s|%.2f|%.2f%n", T.goal, gp[0], gp[1]);
+                meta.printf(Locale.US, "START %.2f %.2f %.1f%n", x, z, yaw);
+            } catch (java.io.IOException e) { throw new RuntimeException(e); }
+        }
+        Object lastGuide = null;
+        int routeNo = 0;
         float veerBias = (rnd.nextBoolean() ? 1 : -1) * T.veer * (0.5f + rnd.nextFloat());
         boolean asked = false;
         float askAt = -1;
@@ -429,6 +456,27 @@ public final class IndoorSim {
             pose(nav, tr, x, z, yaw + wob, now);
             markers(nav, tr, room, x, Sim.CAM_H, z, yaw + wob, Sim.PITCH, t, now, rnd);
             o.time = t;
+            if (csv != null) {
+                IndoorGuide gd = nav.guide;
+                if (gd != null && gd != lastGuide) {                 // new route (start or re-plan): map frame ~ room frame
+                    routeNo++;
+                    StringBuilder b = new StringBuilder(String.format(Locale.US, "ROUTE %d %.1f", routeNo, t));
+                    for (float[] v : gd.pts) b.append(String.format(Locale.US, " %.2f %.2f", v[0], v[1]));
+                    meta.println(b);
+                }
+                lastGuide = gd;
+                try { Sim.writeFrame(new java.io.File(recordDir, String.format(Locale.US, "d/d%04d.pgm", f)), fd, scene); }
+                catch (java.io.IOException e) { throw new RuntimeException(e); }
+                csv.printf(Locale.US, "%d,%.2f,%.3f,%.3f,%.1f,%s,\"%s\",%d,%b,%d%n", f, t, x, z, yaw, last.action,
+                        last.speak == null ? "" : last.speak.replace("\"", "'"), lastNudge == t ? nudgeDir : 0, nav.tf != null,
+                        gd == null ? 0 : routeNo);
+            }
+        }
+        if (csv != null) {
+            csv.close();
+            for (Said sd : heard) meta.printf(Locale.US, "SAID %.2f|%s%n", sd.t, sd.text);
+            meta.printf(Locale.US, "END %.2f %.2f %.2f|%s%n", o.time, x, z, o.collided ? "bumped " + o.hit : o.arrived ? "arrived" : o.fail);
+            meta.close();
         }
         float[] g = place(T.goal);
         o.err = (float) Math.hypot(g[0] - x, g[1] - z);
@@ -447,6 +495,26 @@ public final class IndoorSim {
             }
         }
         return false;
+    }
+
+    /** For each test: score all seeds, then record the first passing run (or seed 0 if none pass). */
+    static void video(java.io.File out, int seeds) {
+        out.mkdirs();
+        try (java.io.PrintWriter list = new java.io.PrintWriter(new java.io.File(out, "tests.txt"))) {
+            for (Test T : tests()) {
+                int ok = 0, pick = -1;
+                for (int s = 0; s < seeds; s++) {
+                    Outcome o = guide(T, record(100 + s), s, false);
+                    if (o.reachedTrue) { ok++; if (pick < 0) pick = s; }
+                }
+                int s = pick < 0 ? 0 : pick;
+                recordDir = new java.io.File(out, T.id);
+                Outcome o = guide(T, record(100 + s), s, false);
+                recordDir = null;
+                list.printf(Locale.US, "%s|%s|%d|%d|%d|%s%n", T.id, T.title, ok, seeds, s, o.reachedTrue ? "PASS" : (o.fail.isEmpty() ? "not arrived" : o.fail));
+                System.out.printf(Locale.US, "%-26s %d/%d recorded seed %d %s%n", T.id, ok, seeds, s, o.reachedTrue ? "PASS" : o.fail);
+            }
+        } catch (java.io.IOException e) { throw new RuntimeException(e); }
     }
 
     static IndoorMap copy(IndoorMap m) {
@@ -483,6 +551,7 @@ public final class IndoorSim {
     }
 
     public static void main(String[] args) {
+        if (args.length > 0 && args[0].equals("video")) { video(new java.io.File(args[1]), args.length > 2 ? Integer.parseInt(args[2]) : 6); return; }
         int seeds = args.length > 0 ? Integer.parseInt(args[0]) : 6;
         String only = args.length > 1 ? args[1] : null;
         boolean verbose = System.getenv("SIMV") != null;
